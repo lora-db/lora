@@ -25,6 +25,10 @@ a release, then describes each release workflow in turn:
       `release.yml` renders the release notes from these commits with
       `git-cliff` (see [Changelog generation](#changelog-generation)). To
       preview them locally: `git cliff --unreleased`.
+- [ ] If this release writes a snapshot, WAL or container format the last one did
+      not: databases written by the last release are in
+      `crates/lora-database/tests/fixtures/upgrade/` (`generate.mjs` there makes
+      them) and in the list of `crates/lora-database/tests/upgrade.rs`.
 - [ ] No `TODO (release)` or `XXX` markers left in code paths touched this cycle (`rg 'TODO ?\(release\)|XXX' crates/`).
 - [ ] `README.md` install / usage snippets still work against a fresh clone.
 - [ ] Licensing is correct:
