@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::{NodeRecord, PropertyValue, RelationshipRecord};
 
 use super::property_index::PropertyIndexKey;
-use super::sorted_property_index::composite_key;
+use super::sorted_property_index::{build_composite, composite_key, SortedScope};
 use super::{InMemoryGraph, StoredIndexEntity};
 
 use super::fulltext_index::{PropertyTermCounts, TermCounts};
@@ -497,18 +497,22 @@ impl InMemoryGraph {
         label: &str,
         components: &[String],
     ) {
-        if !self
-            .sorted_indexes_write(entity)
-            .add_composite_scope(label, components)
+        // Built without the index lock, as the other sorted scopes are.
+        if self
+            .sorted_indexes_read(entity)
+            .has_composite(label, components)
         {
+            let shared = SortedScope::default();
+            self.sorted_indexes_write(entity)
+                .add_built_composite(label, components, shared);
             return;
         }
-        let tuples: Vec<(u64, PropertyIndexKey)> = match entity {
+        let tuples: Vec<(PropertyIndexKey, u64)> = match entity {
             StoredIndexEntity::Node => self
                 .iter_nodes_labelled(label)
                 .filter_map(|(id, node)| {
                     composite_key(components, |c| node.property(c).map(|v| v.to_owned()))
-                        .map(|key| (id, key))
+                        .map(|key| (key, id))
                 })
                 .collect(),
             StoredIndexEntity::Relationship => self
@@ -517,13 +521,12 @@ impl InMemoryGraph {
                     composite_key(components, |c| {
                         rel.properties().get(c).map(|v| v.to_owned())
                     })
-                    .map(|key| (id, key))
+                    .map(|key| (key, id))
                 })
                 .collect(),
         };
-        let mut registry = self.sorted_indexes_write(entity);
-        for (id, key) in tuples {
-            registry.set_composite(label, components, id, Some(key));
-        }
+        let built = build_composite(components, tuples);
+        self.sorted_indexes_write(entity)
+            .add_built_composite(label, components, built);
     }
 }

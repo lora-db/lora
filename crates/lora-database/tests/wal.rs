@@ -732,6 +732,98 @@ fn named_database_checkpoints_by_wal_size_without_sync() {
     assert_eq!(db.node_count(), 810);
 }
 
+/// Closing a database that wrote more than a little log checkpoints it, so
+/// the next open has nothing to replay. A short log, or one of a database
+/// with automatic checkpoints off, is left for the next open.
+#[test]
+fn closing_checkpoints_a_long_log_only() {
+    let dir = TmpDir::new("named-close-checkpoint");
+    let snapshot = dir.path().join("app.loradb.wal").join("snapshot.lsnap");
+    let open = |checkpoint_wal_bytes| {
+        Database::open_named(
+            "app",
+            DatabaseOpenOptions {
+                checkpoint_wal_bytes,
+                ..DatabaseOpenOptions::default().with_database_dir(dir.path())
+            },
+        )
+        .unwrap()
+    };
+    let replayed =
+        |db: &Database<lora_database::InMemoryGraph>| db.wal().unwrap().wal().uncovered_bytes();
+    let write = |db: &Database<lora_database::InMemoryGraph>, count: u32| {
+        db.execute(
+            &format!(
+                "UNWIND range(1, {count}) AS i CREATE (:N {{pad: '{}'}})",
+                "x".repeat(1000)
+            ),
+            rows(),
+        )
+        .unwrap();
+    };
+    const AUTO: u64 = 64 * 1024 * 1024;
+
+    let db = open(AUTO);
+    write(&db, 100);
+    drop(db);
+    let db = open(0);
+    assert!(!snapshot.exists());
+    assert!(replayed(&db) > 0);
+    write(&db, 5_000);
+    drop(db);
+    // Off: the log is still there. Replaying it counts for this close.
+    let db = open(AUTO);
+    assert!(!snapshot.exists());
+    assert!(replayed(&db) > 4 * 1024 * 1024, "{}", replayed(&db));
+    assert_eq!(db.node_count(), 5_100);
+    drop(db);
+    let db = open(AUTO);
+    assert!(snapshot.is_file());
+    assert_eq!(replayed(&db), 0);
+    assert_eq!(db.node_count(), 5_100);
+    // A checkpoint while it runs leaves nothing for the close either.
+    write(&db, 5_000);
+    assert!(replayed(&db) > 4 * 1024 * 1024);
+    db.sync().unwrap();
+    assert_eq!(replayed(&db), 0);
+    write(&db, 1);
+    drop(db);
+    let db = open(AUTO);
+    assert!(replayed(&db) > 0);
+    assert_eq!(db.node_count(), 10_101);
+}
+
+/// A checkpoint on close that fails leaves the log for the next open.
+#[test]
+fn a_failed_checkpoint_on_close_loses_nothing() {
+    let dir = TmpDir::new("named-close-checkpoint-fails");
+    let sidecar = dir.path().join("app.loradb.wal");
+    let open = || {
+        Database::open_named(
+            "app",
+            DatabaseOpenOptions::default().with_database_dir(dir.path()),
+        )
+        .unwrap()
+    };
+    let db = open();
+    db.execute(
+        &format!(
+            "UNWIND range(1, 5000) AS i CREATE (:N {{pad: '{}'}})",
+            "x".repeat(1000)
+        ),
+        rows(),
+    )
+    .unwrap();
+    // A directory where the checkpoint writes its file.
+    let staged = sidecar.join("snapshot.lsnap.tmp");
+    std::fs::create_dir_all(staged.join("in-the-way")).unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&staged);
+    let db = open();
+    assert_eq!(db.node_count(), 5_000);
+    assert!(db.wal().unwrap().wal().uncovered_bytes() > 0);
+}
+
 /// Each checkpoint rewrites the whole snapshot, so the trigger is never
 /// below a quarter of the snapshot's size: a bulk load into a large graph
 /// must not rewrite it back to back every `checkpoint_wal_bytes`.

@@ -68,10 +68,13 @@ pub use intern::{intern, intern_owned};
 // ---------- Index catalog (CREATE INDEX surface) ----------
 pub use memory::{
     CreateIndexError, CreateIndexOutcome, DistinctValues, DropIndexError, DropIndexOutcome,
-    GraphStats, IndexCatalog, IndexConfigValue, IndexDefinition, IndexRequest, ListElementStats,
-    PlanSignature, StoredIndexEntity, StoredIndexKind, StoredIndexState, VectorBackendSnapshot,
-    VectorIndexSnapshot,
+    GraphStats, HnswNodeSnapshot, IndexBuild, IndexCatalog, IndexConfigValue, IndexDefinition,
+    IndexRequest, ListElementStats, PlanSignature, StoredIndexEntity, StoredIndexKind,
+    StoredIndexState, VectorBackendSnapshot, VectorIndexSnapshot,
 };
+
+#[doc(hidden)]
+pub use memory::set_background_index_min_records;
 
 // ---------- Constraint catalog (CREATE CONSTRAINT surface) ----------
 pub use memory::{

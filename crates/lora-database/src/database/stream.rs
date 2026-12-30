@@ -51,6 +51,8 @@ impl Database<InMemoryGraph> {
         let live = match mode {
             TransactionMode::ReadOnly => LiveStoreGuard::Read(self.store.load_full()),
             TransactionMode::ReadWrite => {
+                self.await_indexes(deadline)
+                    .map_err(LoraError::from_anyhow)?;
                 // Acquire the writer lock — writers serialize, but we
                 // do NOT clone the graph yet. Staging is lazy: the
                 // working copy is built only when the first mutating

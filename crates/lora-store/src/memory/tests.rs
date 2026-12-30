@@ -829,10 +829,14 @@ fn star(n: usize) -> Star {
 /// time), so it holds on slow debug builds.
 #[test]
 fn deleting_a_hubs_relationships_is_linear_in_its_degree() {
-    let ratio = |run: &dyn Fn(&mut Star)| {
-        let small = best_ms(|| star(10_000), run);
-        let large = best_ms(|| star(80_000), run);
-        large / small.max(0.01)
+    // Up to three attempts: a busy machine can slow one side alone, while
+    // a quadratic delete is over the limit every time.
+    let within = |ratio: &dyn Fn() -> f64| {
+        let mut ratios = Vec::new();
+        while ratios.len() < 3 && ratios.last().is_none_or(|r| *r >= 24.0) {
+            ratios.push(ratio());
+        }
+        (ratios.last().is_some_and(|r| *r < 24.0), ratios)
     };
     let all_rels = |s: &mut Star| {
         assert_eq!(s.0.delete_relationships(&s.3), s.3.len());
@@ -846,10 +850,13 @@ fn deleting_a_hubs_relationships_is_linear_in_its_degree() {
         ("delete_relationships", &all_rels as &dyn Fn(&mut _)),
         ("detach_delete_nodes", &all_leaves),
     ] {
-        let r = ratio(run);
+        let (met, ratios) = within(&|| {
+            let small = best_ms(|| star(10_000), run);
+            best_ms(|| star(80_000), run) / small.max(0.01)
+        });
         assert!(
-            r < 24.0,
-            "{name}: 8x the relationships took {r:.1}x as long"
+            met,
+            "{name}: 8x the relationships took {ratios:.1?}x as long"
         );
     }
 
@@ -870,8 +877,12 @@ fn deleting_a_hubs_relationships_is_linear_in_its_degree() {
         assert!(s.0.detach_delete_node(s.1));
         assert!(!s.0.has_incident_relationships(s.2));
     };
-    let r = best_ms(pair(80_000), detach_a) / best_ms(pair(10_000), detach_a).max(0.01);
-    assert!(r < 24.0, "detach of a parallel-edge end: 8x took {r:.1}x");
+    let (met, ratios) =
+        within(&|| best_ms(pair(80_000), detach_a) / best_ms(pair(10_000), detach_a).max(0.01));
+    assert!(
+        met,
+        "detach of a parallel-edge end: 8x took {ratios:.1?}x as long"
+    );
 }
 
 #[test]

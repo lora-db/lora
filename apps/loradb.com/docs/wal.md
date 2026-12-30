@@ -454,7 +454,9 @@ that checkpoint on its own, on a background thread, each time its WAL has grown
 by 64 MiB since the last one, or by a quarter of its snapshot's size when
 that is larger (`DatabaseOpenOptions::checkpoint_wal_bytes`, 0 turns it off), so a
 process that never calls `sync()` does not keep every segment and a bulk load
-into a large graph does not rewrite the snapshot over and over. A checkpoint snapshot is stamped with the WAL's current
+into a large graph does not rewrite the snapshot over and over. Closing the
+database takes the checkpoint too when it leaves at least 4 MiB of WAL, and more
+than a sixteenth of the snapshot, for the next open to replay. A checkpoint snapshot is stamped with the WAL's current
 `durableLsn`; in `group-sync` mode that fence
 can trail the newest writes until the background fsync catches up.
 

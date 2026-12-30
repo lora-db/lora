@@ -297,6 +297,10 @@ impl EncodedBatch {
         self.count
     }
 
+    pub(crate) fn encoded_bytes(&self) -> u64 {
+        (self.end - self.start) as u64
+    }
+
     /// Decode the events one at a time, handing each to `f`.
     pub(crate) fn for_each<E: From<WalError>>(
         &self,

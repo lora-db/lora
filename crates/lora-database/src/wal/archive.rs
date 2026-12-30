@@ -5,6 +5,7 @@ mod worker;
 mod workspace;
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -18,7 +19,7 @@ use self::platform::replace_file_atomic;
 use self::platform::sync_dir;
 use self::worker::spawn_archive_worker;
 use self::workspace::{
-    cleanup_stale_temp_paths, make_archive_tmp_path, make_work_dir, prepare_work_dir,
+    cleanup_stale_temp_paths, make_archive_tmp_path, make_work_dir, prepare_and_read,
     remove_work_dir, sorted_wal_files,
 };
 
@@ -59,6 +60,8 @@ pub(crate) struct WalArchive {
     /// an open that fails leaves the container and the work directory as
     /// it found them.
     opened: AtomicBool,
+    /// See [`Self::written_at_close`].
+    written: AtomicBool,
     _archive_lock: ArchiveLock,
 }
 
@@ -82,11 +85,15 @@ fn archive_writer_failure(failure: &str) -> WalError {
 }
 
 impl WalArchive {
-    pub fn open(
+    /// Open the container, creating it if there is none, and hand its base
+    /// snapshot, when it has one, to `read`. Returns what `read` made of
+    /// it, once the whole container was found intact.
+    pub fn open<T>(
         archive_path: PathBuf,
         relative_path: PathBuf,
         max_archive_bytes: u64,
-    ) -> Result<Self, WalError> {
+        read: impl FnOnce(Option<io::Take<fs::File>>) -> T,
+    ) -> Result<(Self, T), WalError> {
         if archive_path.is_dir() {
             return Err(WalError::Malformed(format!(
                 "database container path is a directory: {}",
@@ -100,7 +107,7 @@ impl WalArchive {
         let archive_lock = ArchiveLock::acquire(&archive_path)?;
         cleanup_stale_temp_paths(&archive_path)?;
         let work_dir = make_work_dir(&archive_path);
-        prepare_work_dir(&archive_path, &work_dir, max_archive_bytes)?;
+        let made = prepare_and_read(&archive_path, &work_dir, max_archive_bytes, read)?;
 
         let state = Arc::new((Mutex::new(ArchiveState::default()), Condvar::new()));
         let write_lock = Arc::new(Mutex::new(()));
@@ -112,7 +119,7 @@ impl WalArchive {
             max_archive_bytes,
         ));
 
-        Ok(Self {
+        let archive = Self {
             archive_path,
             relative_path,
             work_dir,
@@ -122,8 +129,10 @@ impl WalArchive {
             checkpoint_lock: Mutex::new(()),
             worker,
             opened: AtomicBool::new(false),
+            written: AtomicBool::new(false),
             _archive_lock: archive_lock,
-        })
+        };
+        Ok((archive, made))
     }
 
     pub fn work_dir(&self) -> &Path {
@@ -139,6 +148,13 @@ impl WalArchive {
     /// files a repair needs.
     pub fn mark_opened(&self) {
         self.opened.store(true, Ordering::Release);
+    }
+
+    /// A checkpoint wrote the container and nothing is written after it, so
+    /// the drop need not write it once more. If something is after all, the
+    /// state is dirty and the drop does.
+    pub fn written_at_close(&self) {
+        self.written.store(true, Ordering::Release);
     }
 
     /// The container's path under its database directory.
@@ -287,12 +303,14 @@ impl Drop for WalArchive {
             match lock.lock() {
                 Ok(mut state) => {
                     // The async archive worker may not have observed the latest dirty
-                    // flag yet. Drop runs after the WAL handle is dropped, so always
+                    // flag yet. Drop runs after the WAL handle is dropped, so
                     // take one final archive snapshot from the fully flushed work
-                    // directory.
-                    state.dirty = true;
+                    // directory, unless a checkpoint just wrote it.
+                    if !self.written.load(Ordering::Acquire) {
+                        state.dirty = true;
+                        state.force = true;
+                    }
                     state.shutdown = true;
-                    state.force = true;
                     cv.notify_one();
                 }
                 Err(mut poisoned) => {

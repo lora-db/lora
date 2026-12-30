@@ -336,6 +336,34 @@ fn write_archive_tmp(wal_dir: &Path, tmp_path: &Path) -> Result<(), WalError> {
     Ok(())
 }
 
+/// The snapshot of the container at `archive_path`, to read in place, when
+/// it is stored as is. `None` when there is none, when it is compressed or
+/// encrypted, or when the container is damaged before it: extracting the
+/// container says which. The frame's checksum is not checked here; the
+/// extraction does that, and the snapshot carries one of its own.
+pub(super) fn stored_snapshot(archive_path: &Path) -> Option<io::Take<File>> {
+    let mut file = File::open(archive_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    read_container_header(&mut file).ok()?;
+    loop {
+        let FrameOrTrailer::Frame(header) = read_frame_or_trailer(&mut file).ok()?? else {
+            return None;
+        };
+        let name = i64::from(header.name_len);
+        let body_at = file.seek(SeekFrom::Current(name)).ok()?;
+        if header.body_len > file_len.saturating_sub(body_at) {
+            return None;
+        }
+        if header.kind == FRAME_KIND_SNAPSHOT {
+            let as_is = header.flags & (FLAG_COMPRESSED | FLAG_ENCRYPTED) == 0
+                && header.codec == CODEC_PLAIN
+                && header.encryption == ENCRYPTION_NONE;
+            return as_is.then(|| file.take(header.body_len));
+        }
+        file.seek(SeekFrom::Start(body_at + header.body_len)).ok()?;
+    }
+}
+
 /// Extract the frames of `archive_path` into `dest_dir`: the snapshot to
 /// [`SNAPSHOT_FILE_NAME`] and, when `wal` is set, each WAL segment under its
 /// own name. Every frame streams through, so memory stays bounded by the

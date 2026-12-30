@@ -326,7 +326,7 @@ impl VectorIndexRegistry {
 
     /// Insert `vector` for `entity_id` into every index whose
     /// `(label, property)` matches. Used by both the initial backfill
-    /// from `activate_vector_index` and per-mutation maintenance.
+    /// and per-mutation maintenance.
     pub(super) fn insert_for(
         &mut self,
         label: &str,
@@ -341,25 +341,18 @@ impl VectorIndexRegistry {
         }
     }
 
-    /// [`Self::insert_for`] for many entities at once: an HNSW index is
-    /// built in parallel rounds (see [`HnswBackend::insert_many`]).
-    pub(super) fn insert_many_for(
-        &mut self,
-        label: &str,
-        property: &str,
-        items: Vec<(u64, LoraVector)>,
-    ) {
-        for entry in self.by_name.values_mut() {
-            if entry.label == label && entry.property == property {
-                match &mut entry.backend {
-                    VectorBackend::Hnsw(b) => b.insert_many(items.clone()),
-                    VectorBackend::Flat(b) => {
-                        for (id, vector) in &items {
-                            b.insert(*id, vector.clone());
-                        }
-                    }
+    /// Insert many entities into the index `name`: an HNSW index is built
+    /// in parallel rounds (see [`HnswBackend::insert_many`]). Other indexes
+    /// on the same scope already hold them.
+    pub(super) fn insert_many_into(&mut self, name: &str, items: Vec<(u64, LoraVector)>) {
+        match self.by_name.get_mut(name).map(|entry| &mut entry.backend) {
+            Some(VectorBackend::Hnsw(b)) => b.insert_many(items),
+            Some(VectorBackend::Flat(b)) => {
+                for (id, vector) in items {
+                    b.insert(id, vector);
                 }
             }
+            None => {}
         }
     }
 
@@ -395,8 +388,13 @@ impl VectorIndexRegistry {
     /// registry. Flat backends are skipped because their state is
     /// reconstructible from the property store at zero cost — only
     /// HNSW pays the O(n log n) rebuild penalty that justifies
-    /// shipping graph topology through the snapshot pipeline.
-    pub(super) fn to_snapshots(&self, entity: StoredIndexEntity) -> Vec<VectorIndexSnapshot> {
+    /// shipping graph topology through the snapshot pipeline. `vectors`
+    /// includes the vectors, which the records hold too.
+    pub(super) fn to_snapshots(
+        &self,
+        entity: StoredIndexEntity,
+        vectors: bool,
+    ) -> Vec<VectorIndexSnapshot> {
         let mut out = Vec::new();
         for (name, entry) in &self.by_name {
             if let VectorBackend::Hnsw(b) = &entry.backend {
@@ -405,35 +403,40 @@ impl VectorIndexRegistry {
                     entity,
                     label: entry.label.clone(),
                     property: entry.property.clone(),
-                    data: VectorBackendSnapshot::Hnsw(b.to_snapshot(entry.similarity)),
+                    data: VectorBackendSnapshot::Hnsw(b.to_snapshot(vectors)),
                 });
             }
         }
         out
     }
 
-    /// Replace the backend for `snapshot.name` with one rebuilt from
-    /// the snapshot data. No-op if the index isn't registered, the
-    /// snapshot kind doesn't match, or the scope (label/property)
-    /// diverges — all signals that the catalog and the snapshot are
-    /// out of step, in which case we fall back to the property-store
-    /// backfill.
-    pub(super) fn restore_snapshot(&mut self, snapshot: VectorIndexSnapshot) -> bool {
+    /// Install a saved graph as the backend of the index it names, over
+    /// `vectors`, the index's vectors read from the records in id order.
+    /// `false`, changing nothing, when the index is not registered, is of
+    /// another kind or scope, or the graph does not fit the vectors: the
+    /// caller then builds the index from the records.
+    pub(super) fn restore_snapshot(
+        &mut self,
+        snapshot: VectorIndexSnapshot,
+        vectors: impl IntoIterator<Item = (u64, LoraVector)>,
+    ) -> bool {
         let Some(entry) = self.by_name.get_mut(&snapshot.name) else {
             return false;
         };
         if entry.label != snapshot.label || entry.property != snapshot.property {
             return false;
         }
-        match snapshot.data {
-            VectorBackendSnapshot::Hnsw(snap) => {
-                if !matches!(entry.backend, VectorBackend::Hnsw(_)) {
-                    return false;
-                }
-                entry.similarity = snap.similarity;
-                entry.backend = VectorBackend::Hnsw(HnswBackend::from_snapshot(snap));
+        let (VectorBackend::Hnsw(backend), VectorBackendSnapshot::Hnsw(saved)) =
+            (&entry.backend, snapshot.data)
+        else {
+            return false;
+        };
+        match backend.restored(saved, vectors) {
+            Some(restored) => {
+                entry.backend = VectorBackend::Hnsw(restored);
                 true
             }
+            None => false,
         }
     }
 }

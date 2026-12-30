@@ -242,6 +242,29 @@ impl IdSet {
         Self::pack(Unpacked::One(id))
     }
 
+    /// The set of `ids`, which ascend and are not empty: chunked as
+    /// appending them one by one chunks them.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(super) fn from_ascending(ids: &[u64]) -> Self {
+        debug_assert!(!ids.is_empty() && ids.is_sorted_by(|a, b| a < b));
+        Self::pack(match ids {
+            [only] => Unpacked::One(*only),
+            _ if ids.len() <= SMALL_MAX => Unpacked::Small(Box::new(ids.to_vec())),
+            _ => {
+                let groups = ids
+                    .chunks(CHUNK * GROUP)
+                    .map(|group| {
+                        Arc::new(group.chunks(CHUNK).map(|c| Arc::new(c.to_vec())).collect())
+                    })
+                    .collect();
+                Unpacked::Large(Arc::new(Large {
+                    groups,
+                    len: ids.len(),
+                }))
+            }
+        })
+    }
+
     /// Insert `id`; returns `false` if it was already present.
     pub(super) fn insert(&mut self, id: u64) -> bool {
         self.update(|set| set.insert(id))

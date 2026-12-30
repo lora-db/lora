@@ -106,7 +106,14 @@ where
     /// staged working copy. The caller mutates the staged graph and
     /// either calls `publish()` to install it (atomically replacing the live
     /// store) or drops the guard to discard the changes.
+    ///
+    /// Waits for the indexes an open left to build. A caller that changes
+    /// the graph, rather than replacing it, checks them first with
+    /// [`Self::await_indexes`].
     pub(crate) fn write_store(&self) -> WriteGuard<'_, S> {
+        if let Some(indexes) = &self.index_build {
+            indexes.wait(None);
+        }
         let lock = self
             .writer
             .lock()
@@ -133,6 +140,7 @@ where
         &self,
         deadline: Option<Instant>,
     ) -> Result<WriteGuard<'_, S>> {
+        self.await_indexes(deadline)?;
         let Some(deadline) = deadline else {
             return Ok(self.write_store());
         };
@@ -200,6 +208,7 @@ where
         if TypeId::of::<S>() == TypeId::of::<InMemoryGraph>() {
             return self.run_with_durable_recorder(f);
         }
+        self.await_indexes(None)?;
         let guard = self.write_store();
         self.with_logged_write_guard(guard, WalAbortPolicy::AbortOnly, f)
     }
@@ -255,6 +264,7 @@ where
         may_delete: bool,
         f: impl FnOnce(&mut S) -> Result<R>,
     ) -> Result<R> {
+        self.await_indexes(None)?;
         let _commit_lock = self
             .writer
             .lock()

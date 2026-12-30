@@ -175,7 +175,10 @@ fn opening_a_long_wal_history_replays_it_in_bounded_memory_and_compacts() {
     let dir = TmpDir::new("history");
 
     {
-        let db = Database::open_named("app", options(&dir.path, u64::MAX)).unwrap();
+        // Without automatic checkpoints, or the close would take one.
+        let mut options = options(&dir.path, u64::MAX);
+        options.checkpoint_wal_bytes = 0;
+        let db = Database::open_named("app", options).unwrap();
         write_history(&db);
     }
     let history = container(&dir.path);

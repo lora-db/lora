@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use std::sync::Arc;
 
-use super::cow::{CowMap, CowOrdMap};
+use super::cow::{route, top_slot, CowMap, CowOrdMap, FastHashMap, TOP_SLOTS};
 use super::id_map::CowIdMap;
 
 use super::StoredIndexEntity;
@@ -47,8 +47,36 @@ use super::StoredIndexEntity;
 const TERM_PART: usize = 64;
 const ENTITY_LEAF: usize = 112;
 
-/// An entity's terms, in term order, sharing the posting lists' keys.
-type EntityTerms = Arc<[Arc<str>]>;
+/// An entity's terms, in term order, each ended by a [`TERM_END`]. Packed
+/// into one string: a term is mostly shorter than a pointer to it, and a
+/// build on every core would contend for the reference counts of common
+/// terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EntityTerms(Arc<str>);
+
+/// In no term: terms are runs of letters and digits.
+const TERM_END: char = '\0';
+
+impl EntityTerms {
+    /// `packed` is a scratch buffer.
+    fn new<'a>(terms: impl Iterator<Item = &'a str>, packed: &mut String) -> Self {
+        packed.clear();
+        for term in terms {
+            debug_assert!(!term.contains(TERM_END));
+            packed.push_str(term);
+            packed.push(TERM_END);
+        }
+        Self(Arc::from(packed.as_str()))
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.split_terminator(TERM_END)
+    }
+
+    pub(super) fn packed_len(&self) -> usize {
+        self.0.len()
+    }
+}
 
 pub(super) type TermCounts = BTreeMap<String, u32>;
 pub(super) type PropertyTermCounts = BTreeMap<String, TermCounts>;
@@ -228,13 +256,12 @@ pub(super) struct FulltextIndex {
     pub properties: Vec<String>,
     /// `term → entity → term_frequency`. Term frequency is the count of
     /// tokens for the entity across all covered properties.
-    /// Keys are `Arc<str>` shared with `entity_terms`, so copying a
-    /// partition for a write bumps refcounts instead of reallocating term
-    /// strings.
+    /// Keys are `Arc<str>`, so copying a partition for a write bumps
+    /// refcounts instead of reallocating term strings.
     pub(super) postings: CowOrdMap<Arc<str>, CowIdMap<u32>, TERM_PART>,
     /// `entity → set<term>` reverse map so re-indexing can remove the
     /// stale contribution before adding the new one.
-    pub(super) entity_terms: CowMap<u64, Arc<[Arc<str>]>, ENTITY_LEAF>,
+    pub(super) entity_terms: CowMap<u64, EntityTerms, ENTITY_LEAF>,
 }
 
 impl FulltextIndex {
@@ -251,9 +278,9 @@ impl FulltextIndex {
     /// ascending entity order with each entity once. The same index
     /// [`Self::reindex_entity`] builds entity by entity, without a walk of
     /// the term map per term of each entity: the distinct terms are sorted
-    /// once, the postings are filed under their term's rank by counting,
-    /// and both maps are filled in order, on every core when the build
-    /// allows.
+    /// once, each chunk files its postings under their terms' ranks by
+    /// counting, and both maps are filled in order. Every step but the
+    /// joins runs on every core when the build allows.
     pub(super) fn from_chunks(
         labels: Vec<String>,
         properties: Vec<String>,
@@ -264,96 +291,50 @@ impl FulltextIndex {
             .iter()
             .flat_map(|chunk| chunk.entities.iter().map(|(id, _)| *id))
             .is_sorted_by(|a, b| a < b));
-
-        // Number the distinct terms across the chunks, then rank them.
-        let mut numbers: HashMap<&str, u32> = HashMap::new();
-        let mut distinct: Vec<&str> = Vec::new();
-        let global: Vec<Vec<u32>> = chunks
-            .iter()
-            .map(|chunk| {
-                chunk
-                    .terms
-                    .iter()
-                    .map(|term| {
-                        *numbers.entry(term.as_str()).or_insert_with(|| {
-                            distinct.push(term.as_str());
-                            (distinct.len() - 1) as u32
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        drop(numbers);
-        if distinct.is_empty() {
+        let (terms, ranks) = rank_terms(&chunks);
+        if terms.is_empty() {
             return index;
         }
-        let mut order: Vec<u32> = (0..distinct.len() as u32).collect();
-        par_sort_unstable_by(&mut order, |a, b| {
-            distinct[*a as usize].cmp(distinct[*b as usize])
-        });
-        let mut rank_of = vec![0u32; distinct.len()];
-        for (rank, number) in order.iter().enumerate() {
-            rank_of[*number as usize] = rank as u32;
-        }
-        let terms: Vec<Arc<str>> = order
-            .iter()
-            .map(|number| Arc::from(distinct[*number as usize]))
-            .collect();
-        drop(order);
-        // Each chunk's term numbers as ranks.
-        let ranks: Vec<Vec<u32>> = global
-            .into_iter()
-            .map(|numbers| {
-                numbers
-                    .into_iter()
-                    .map(|number| rank_of[number as usize])
-                    .collect()
-            })
-            .collect();
-        drop(rank_of);
 
-        // File every posting under its term's rank. The chunks are read in
-        // entity order, so each term's entities land in id order.
-        let mut starts = vec![0usize; terms.len() + 1];
-        for (chunk, ranks) in chunks.iter().zip(&ranks) {
-            for (term, _) in &chunk.counts {
-                starts[ranks[*term as usize] as usize + 1] += 1;
-            }
-        }
-        for rank in 0..terms.len() {
-            starts[rank + 1] += starts[rank];
-        }
-        let mut filed: Vec<(u64, u32)> = vec![(0, 0); starts[terms.len()]];
-        let mut next = starts.clone();
-        for (chunk, ranks) in chunks.iter().zip(&ranks) {
-            let mut from = 0;
-            for (id, end) in &chunk.entities {
-                for (term, tf) in &chunk.counts[from..*end as usize] {
-                    let at = &mut next[ranks[*term as usize] as usize];
-                    filed[*at] = (*id, *tf);
-                    *at += 1;
+        // Each term's posting list: the chunks are read in entity order,
+        // so its entities are appended in id order.
+        const TERMS: usize = 1 << 10;
+        let filed: Vec<FiledChunk> =
+            par_map_range(chunks.len(), |at| FiledChunk::new(&chunks[at], &ranks[at]));
+        let lists: Vec<Vec<CowIdMap<u32>>> = par_map_range(terms.len().div_ceil(TERMS), |block| {
+            let first = block * TERMS;
+            let end = (first + TERMS).min(terms.len());
+            let mut lists = Vec::new();
+            lists.resize_with(end - first, CowIdMap::default);
+            for (chunk, filed) in chunks.iter().zip(&filed) {
+                let from = filed.runs.partition_point(|run| (run.0 as usize) < first);
+                for run in from..filed.runs.len() {
+                    let rank = filed.runs[run].0 as usize;
+                    if rank >= end {
+                        break;
+                    }
+                    let list: &mut CowIdMap<u32> = &mut lists[rank - first];
+                    for (entity, tf) in filed.postings(run) {
+                        list.insert(chunk.entities[*entity as usize].0, *tf);
+                    }
                 }
-                from = *end as usize;
             }
-        }
-        drop(next);
-
-        // Each term's posting list: appends, in id order.
-        let lists: Vec<CowIdMap<u32>> = par_map_range(terms.len(), |rank| {
-            let mut list = CowIdMap::default();
-            for (id, tf) in &filed[starts[rank]..starts[rank + 1]] {
-                list.insert(*id, *tf);
-            }
-            list
+            lists
         });
         drop(filed);
 
         // Each entity's terms, in term order as `reindex_entity` files
-        // them, sharing the posting lists' keys.
-        let held: Vec<Vec<(u64, EntityTerms)>> = par_map_range(chunks.len(), |at| {
+        // them: first by chunk, split by the slot the entity takes in the
+        // map, then the map by slot.
+        type Held = Vec<(u64, u64, EntityTerms)>;
+        let held: Vec<Vec<Held>> = par_map_range(chunks.len(), |at| {
             let (chunk, ranks) = (&chunks[at], &ranks[at]);
-            let mut out = Vec::with_capacity(chunk.entities.len());
+            let mut slots: Vec<Held> = Vec::new();
+            slots.resize_with(TOP_SLOTS, || {
+                Vec::with_capacity(chunk.entities.len().div_ceil(TOP_SLOTS))
+            });
             let mut mine: Vec<u32> = Vec::new();
+            let mut packed = String::new();
             let mut from = 0;
             for (id, end) in &chunk.entities {
                 mine.clear();
@@ -363,25 +344,31 @@ impl FulltextIndex {
                         .map(|(term, _)| ranks[*term as usize]),
                 );
                 mine.sort_unstable();
-                let held: EntityTerms = mine
-                    .iter()
-                    .map(|rank| terms[*rank as usize].clone())
-                    .collect();
-                out.push((*id, held));
+                let held =
+                    EntityTerms::new(mine.iter().map(|rank| &*terms[*rank as usize]), &mut packed);
+                let route = route(id);
+                slots[top_slot(route)].push((route, *id, held));
                 from = *end as usize;
             }
-            out
+            slots
         });
-        index.entity_terms = CowMap::with_shape(
-            held.iter()
-                .flatten()
-                .map(|(id, _)| super::cow::route(id))
-                .collect(),
-        );
-        for (id, terms) in held.into_iter().flatten() {
-            index.entity_terms.insert(id, terms);
+        drop((chunks, ranks));
+        let mut by_slot: Vec<Vec<Held>> = Vec::new();
+        by_slot.resize_with(TOP_SLOTS, || Vec::with_capacity(held.len()));
+        for chunk in held {
+            for (slot, part) in chunk.into_iter().enumerate() {
+                by_slot[slot].push(part);
+            }
         }
-        index.postings = CowOrdMap::from_sorted(terms.into_iter().zip(lists));
+        index.entity_terms = CowMap::from_slots(par_map_vec(by_slot, |slot, parts| {
+            let mut entries: Held = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+            for part in parts {
+                entries.extend(part);
+            }
+            entries.sort_unstable_by_key(|(route, ..)| *route);
+            (slot, CowMap::from_routed(entries))
+        }));
+        index.postings = CowOrdMap::from_sorted(terms.into_iter().zip(lists.into_iter().flatten()));
         index
     }
 
@@ -402,45 +389,39 @@ impl FulltextIndex {
     pub(super) fn reindex_entity(&mut self, entity_id: u64, terms: TermCounts) {
         // Drop old contribution.
         if let Some(old_terms) = self.entity_terms.remove(&entity_id) {
-            for term in old_terms.iter() {
-                let emptied = self.postings.get_mut(&**term).is_some_and(|bucket| {
-                    bucket.remove(&entity_id);
-                    bucket.is_empty()
-                });
-                if emptied {
-                    self.postings.remove(&**term);
-                }
-            }
+            self.drop_postings(entity_id, &old_terms);
         }
         if terms.is_empty() {
             return;
         }
-        let mut new_terms: Vec<Arc<str>> = Vec::with_capacity(terms.len());
+        let held = EntityTerms::new(terms.keys().map(String::as_str), &mut String::new());
         for (term, tf) in terms {
-            // Share the posting list's key: a fresh `Arc` per entity would
-            // keep another copy of the term for every entity holding it.
-            let term: Arc<str> = match self.postings.get_key_value(term.as_str()) {
-                Some((stored, _)) => stored.clone(),
-                None => Arc::from(term),
-            };
-            self.postings
-                .get_or_insert_with(term.clone(), CowIdMap::default)
-                .insert(entity_id, tf);
-            new_terms.push(term);
+            if let Some(list) = self.postings.get_mut(term.as_str()) {
+                list.insert(entity_id, tf);
+            } else {
+                self.postings
+                    .get_or_insert_with(Arc::from(term), CowIdMap::default)
+                    .insert(entity_id, tf);
+            }
         }
-        self.entity_terms.insert(entity_id, new_terms.into());
+        self.entity_terms.insert(entity_id, held);
     }
 
     pub(super) fn remove_entity(&mut self, entity_id: u64) {
         if let Some(terms) = self.entity_terms.remove(&entity_id) {
-            for term in terms.iter() {
-                let emptied = self.postings.get_mut(&**term).is_some_and(|bucket| {
-                    bucket.remove(&entity_id);
-                    bucket.is_empty()
-                });
-                if emptied {
-                    self.postings.remove(&**term);
-                }
+            self.drop_postings(entity_id, &terms);
+        }
+    }
+
+    /// Take `entity_id` out of the posting lists of `terms`.
+    fn drop_postings(&mut self, entity_id: u64, terms: &EntityTerms) {
+        for term in terms.iter() {
+            let emptied = self.postings.get_mut(term).is_some_and(|bucket| {
+                bucket.remove(&entity_id);
+                bucket.is_empty()
+            });
+            if emptied {
+                self.postings.remove(term);
             }
         }
     }
@@ -627,12 +608,125 @@ pub(super) struct TokenisedChunk {
     counts: Vec<(u32, u32)>,
 }
 
+/// The distinct terms of `chunks` in order, and per chunk the rank there
+/// of each of its terms.
+fn rank_terms(chunks: &[TokenisedChunk]) -> (Vec<Arc<str>>, Vec<Vec<u32>>) {
+    // The terms are split by hash, so that each shard finds its distinct
+    // ones on its own: per chunk and shard, the chunk's terms in it.
+    const SHARDS: usize = 32;
+    let split: Vec<Vec<Vec<u32>>> = par_map_range(chunks.len(), |at| {
+        let mut shards = vec![Vec::new(); SHARDS];
+        for (number, term) in chunks[at].terms.iter().enumerate() {
+            shards[route(term.as_str()) as usize % SHARDS].push(number as u32);
+        }
+        shards
+    });
+    // Per shard: its distinct terms, and per chunk the position among them
+    // of each of the chunk's terms in the shard.
+    let shards: Vec<(Vec<&str>, Vec<Vec<u32>>)> = par_map_range(SHARDS, |shard| {
+        let mut numbers: FastHashMap<&str, u32> = FastHashMap::default();
+        let mut distinct: Vec<&str> = Vec::new();
+        let positions = chunks
+            .iter()
+            .zip(&split)
+            .map(|(chunk, split)| {
+                split[shard]
+                    .iter()
+                    .map(|term| {
+                        let term = chunk.terms[*term as usize].as_str();
+                        *numbers.entry(term).or_insert_with(|| {
+                            distinct.push(term);
+                            (distinct.len() - 1) as u32
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        (distinct, positions)
+    });
+
+    let mut starts = Vec::with_capacity(SHARDS);
+    let mut distinct: Vec<&str> = Vec::new();
+    for (terms, _) in &shards {
+        starts.push(distinct.len());
+        distinct.extend(terms);
+    }
+    let mut order: Vec<u32> = (0..distinct.len() as u32).collect();
+    par_sort_unstable_by(&mut order, |a, b| {
+        distinct[*a as usize].cmp(distinct[*b as usize])
+    });
+    let mut rank_of = vec![0u32; distinct.len()];
+    for (rank, number) in order.iter().enumerate() {
+        rank_of[*number as usize] = rank as u32;
+    }
+    let ranks = par_map_range(chunks.len(), |at| {
+        let mut ranks = vec![0u32; chunks[at].terms.len()];
+        for (shard, terms) in split[at].iter().enumerate() {
+            for (term, position) in terms.iter().zip(&shards[shard].1[at]) {
+                ranks[*term as usize] = rank_of[starts[shard] + *position as usize];
+            }
+        }
+        ranks
+    });
+    let terms = order
+        .iter()
+        .map(|number| Arc::from(distinct[*number as usize]))
+        .collect();
+    (terms, ranks)
+}
+
+/// A chunk's postings grouped by term, in term order.
+struct FiledChunk {
+    /// Each term's rank, and where its postings end.
+    runs: Vec<(u32, u32)>,
+    /// `(position in the chunk's entities, frequency)`, ascending within a
+    /// term.
+    postings: Vec<(u32, u32)>,
+}
+
+impl FiledChunk {
+    /// `ranks`: the rank of each of the chunk's terms.
+    fn new(chunk: &TokenisedChunk, ranks: &[u32]) -> Self {
+        let mut order: Vec<u32> = (0..ranks.len() as u32).collect();
+        order.sort_unstable_by_key(|term| ranks[*term as usize]);
+        let mut held = vec![0u32; ranks.len()];
+        for (term, _) in &chunk.counts {
+            held[*term as usize] += 1;
+        }
+        // Where each term's next posting goes.
+        let mut next = vec![0u32; ranks.len()];
+        let mut runs = Vec::with_capacity(ranks.len());
+        let mut end = 0;
+        for &term in &order {
+            next[term as usize] = end;
+            end += held[term as usize];
+            runs.push((ranks[term as usize], end));
+        }
+        let mut postings = vec![(0, 0); chunk.counts.len()];
+        let mut from = 0;
+        for (entity, (_, end)) in chunk.entities.iter().enumerate() {
+            for (term, tf) in &chunk.counts[from..*end as usize] {
+                let at = &mut next[*term as usize];
+                postings[*at as usize] = (entity as u32, *tf);
+                *at += 1;
+            }
+            from = *end as usize;
+        }
+        Self { runs, postings }
+    }
+
+    fn postings(&self, run: usize) -> &[(u32, u32)] {
+        let from = run.checked_sub(1).map_or(0, |last| self.runs[last].1);
+        &self.postings[from as usize..self.runs[run].1 as usize]
+    }
+}
+
 /// Tokenises entities into a [`TokenisedChunk`]. A term is spelled once
 /// per chunk, not once per occurrence.
 #[derive(Default)]
 pub(super) struct ChunkTokeniser {
     chunk: TokenisedChunk,
-    numbers: HashMap<String, u32>,
+    numbers: FastHashMap<String, u32>,
     /// The current entity's term numbers, one per token.
     tokens: Vec<u32>,
     buf: String,
@@ -725,6 +819,25 @@ fn par_sort_unstable_by<T: Send>(
     items.sort_unstable_by(compare);
 }
 
+/// `make(i, items[i])` for each item, on every core when the build allows.
+fn par_map_vec<I: Send, T: Send>(items: Vec<I>, make: impl Fn(usize, I) -> T + Sync) -> Vec<T> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+        items
+            .into_par_iter()
+            .enumerate()
+            .map(|(at, item)| make(at, item))
+            .collect()
+    }
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(at, item)| make(at, item))
+        .collect()
+}
+
 /// `make(0), make(1), .. make(len - 1)`, on every core when the build
 /// allows.
 fn par_map_range<T: Send>(len: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -803,19 +916,22 @@ mod tests {
         assert_eq!(r, vec![(1, 1.0)]);
     }
 
-    /// Entities holding the same term share the posting list's key
-    /// instead of each keeping a copy.
+    /// An entity's packed terms give back each term, those with the same
+    /// start and those outside ASCII included.
     #[test]
-    fn entities_share_the_stored_term() {
+    fn packed_terms_give_back_each_term() {
         let mut idx = FulltextIndex::new(vec!["L".into()], vec!["p".into()]);
-        idx.reindex_entity(1, tokenize_to_term_counts("alpha beta"));
-        idx.reindex_entity(2, tokenize_to_term_counts("beta alpha"));
-        let (stored, _) = idx.postings.get_key_value("alpha").expect("indexed");
-        for id in [1, 2] {
-            let terms = idx.entity_terms.get(&id).expect("indexed");
-            let term = terms.iter().find(|t| &***t == "alpha").expect("term");
-            assert!(Arc::ptr_eq(term, stored), "entity {id}");
-        }
+        idx.reindex_entity(1, tokenize_to_term_counts("ab a\0b 東京 a ab\u{2126}"));
+        let terms = idx.entity_terms.get(&1).expect("indexed");
+        let terms: Vec<&str> = terms.iter().collect();
+        assert_eq!(terms, ["a", "ab", "abω", "b", "東京"]);
+        assert_eq!(idx.postings.iter().count(), terms.len());
+        idx.remove_entity(1);
+        assert_eq!(idx.postings.iter().count(), 0);
+        assert!(EntityTerms::new([].into_iter(), &mut String::new())
+            .iter()
+            .next()
+            .is_none());
     }
 
     #[test]

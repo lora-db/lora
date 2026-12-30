@@ -31,7 +31,8 @@ Every save, checkpoint and `sync()` through `Database` writes format 3. The body
 graph's dictionaries (labels, relationship types, property keys, and the short
 string values the graph stores by number), then holds the records in frames of
 4,096 ids each: node frames, then relationship frames, then one catalog frame
-(index definitions, constraint definitions, vector index trailer), then an end
+(index definitions, constraint definitions, vector index trailer), then, when
+the graph has an HNSW index, frames with that index's links, then an end
 marker. Each frame is compressed on its own (zstd, raw deflate for gzip, or
 stored as is), so frames are built and decoded on every core:
 
@@ -42,9 +43,9 @@ stored as is), so frames are built and decoded on every core:
 - **Reading** (opening a named or snapshot-backed database, `recover`,
   `load_snapshot_from*` and `in_memory_from_snapshot`, so every binding's
   `loadSnapshot` and the admin restore) decodes a round of
-  frames into the store's record encoding on the thread pool while the calling
-  thread files the round before into the graph and reads the round after. The
-  catalogs are then registered, and every index population and constraint scan
+  frames into the store's record encoding on the thread pool, where one thread
+  also files the round before into the graph, while the calling thread reads the
+  round after. The catalogs are then registered, and every index population and constraint scan
   runs at once, each also split over the cores (see
   [Restart cost](#restart-cost)).
 
@@ -62,7 +63,41 @@ ahead at most 256 MiB of raw frames, so a crafted file cannot make a reader hold
 much more than a gigabyte before its records are checked. A single record
 larger than 1 GiB cannot be snapshotted and fails the save. A node listing one
 label twice is refused, in either format.
-Encryption seals the whole body, as in format 2. The layout is documented in
+Encryption seals the whole body, as in format 2.
+
+The framed body has a version of its own:
+
+| Framed body version | Written | HNSW index |
+|---|---|---|
+| 1 | For a graph without an HNSW index, and by every release before 0.37 | In the catalog frame, as JSON with a copy of every vector |
+| 2 | For a graph with an HNSW index, since 0.37 | Options in the catalog frame, links in frames of 4,096 nodes each, no vectors: they are in the node and relationship records |
+
+So a database without an HNSW index still opens in a release from 0.34 on, and
+one with an HNSW index does not open before 0.37 once this release has
+checkpointed it.
+
+An upgrade needs no migration: this release opens the databases of older ones,
+with their logs, and rewrites a file at its next checkpoint, which closing the
+database can be. To keep the way back open, copy the database first while it is
+closed, with the log directory if there is one:
+
+```bash
+cp -R data/app.loradb data/app.loradb.wal backup/   # the second may not exist
+```
+
+`lora-database/tests/upgrade.rs` opens files written by releases 0.10.1, 0.20.2,
+0.33.1 and 0.36.3.
+
+Version 1 had a size problem: no limit was checked when the catalog frame was
+written, but a reader refuses a frame over 1 GiB, so a release before 0.37 could
+save a database (from somewhere between 50,000 and 100,000 vectors of 1,536
+dimensions, depending on how many digits they have) that it then refused to
+open. Such a file opens now. Its saved links are skipped, the HNSW
+index is built from the records, which can take minutes. That repeats on every
+open until the next checkpoint writes version 2, so call `sync()` once after
+such an open.
+
+The layout is documented in
 `crates/lora-snapshot/src/chunked.rs`.
 
 Builds without threads (wasm, or `default-features = false`) write and read the
@@ -106,15 +141,89 @@ the same graph from a format 2 snapshot, and `sync()` took about 0.35 s instead
 of 4.7 s. Measure your own with
 `cargo run --release -p lora-database --example open_probe -- <dir>`.
 
+What a snapshot saves of an index is its definition, and for an HNSW index its
+links. Everything else is built from the records when the database opens, on
+every core: a saved copy would make the file and every `sync()` larger and would
+have to be checked against the records anyway. Saved HNSW links are checked too:
+if they do not form a graph over exactly the indexed vectors, the index is built
+again instead.
+
+#### Indexes are built behind the open
+
+From 131,072 nodes and relationships together, `open_named`,
+`open_with_wal_snapshots` and `recover` return once the records are loaded and
+the WAL is replayed. The indexes are built after that, on a pool of threads of
+their own. Vector indexes are the exception: they are ready when the open
+returns, which is quick for one whose links were saved.
+
+| Right after the open | What happens |
+|---|---|
+| A query that reads no declared index, such as a count or a match by label | Runs at once |
+| A query that reads an index still to be built | Waits for that index, which moves to the front of the queue. With a deadline it fails with a timeout once that passes, and cancelling it ends the wait |
+| A write, or a read-write transaction | Waits for every index, so uniqueness is checked against complete ones. With a deadline it fails with a timeout, as when another writer holds the lock |
+| `sync()` | Runs at once: a snapshot does not hold these indexes |
+| Closing the database | Drops the indexes not started yet |
+
+```rust
+let db = Database::open_named("app", options)?;           // records are loaded
+db.execute("MATCH (p:Person) RETURN count(p)", None)?;    // does not wait
+db.execute("MATCH (p:Person {email: 'a@x'}) RETURN p", None)?; // waits for `email`
+db.execute("CREATE (:Person {email: 'b@x'})", None)?;     // waits for the rest
+```
+
+To take the whole wait at a moment of your choosing, such as before a health
+check reports ready, open a read-write transaction and drop it.
+
+The constraints are checked against the loaded data in the same pass. Data that
+violates one takes a damaged or altered file. A large database then opens for
+reading only: every write fails with an error that names the constraint. A
+small one is checked before the open returns, and the open fails.
+
+`Database::load_snapshot*`, `in_memory_from_snapshot`, builds without threads
+and wasm build every index before they return.
+
+On the same 10-core machine, before and after 0.37:
+
+| Database | Open before | Open after | Every index ready |
+|---|---|---|---|
+| 1.2M nodes, 1.4M relationships, more than 60 constraints plus RANGE and FULLTEXT indexes, 10 threads | 1.07 s | 0.24 s | 0.45 s |
+| The same, 4 threads | 1.34 s | 0.35 s | 0.73 s |
+| The same, 1 thread | 3.62 s | 1.01 s | 2.33 s |
+| 20,000 vectors of 384 dimensions under an HNSW index | 6.4 s | 0.14 s | 0.14 s |
+
+"Every index ready" is the open and then the first write. The order of RANGE
+indexes is not saved: on one thread the sorting is 0.14 s of the time after the
+open, too little to grow every snapshot for. Before 0.37 the open
+waited for every index itself.
+
+With about 75 MB of log on a database of 3M nodes and 3M relationships, an open
+that replayed it took 1.15 s. After a close that checkpointed, the next open
+took 0.4 to 0.6 s, and that close took 0.5 s instead of 0.2 s
+(`open_probe <dir> wal 60` and `open_probe <dir> close 60`).
+
+Measure an HNSW index of your own size with
+`cargo run --release -p lora-database --example vector_probe -- <dir> build 20000 384`
+and then the same command with only `<dir>`.
+
+A uniqueness or key constraint on one property is checked from its own index
+once that is built: when the index holds as many distinct values as the label
+has nodes, no two share one and none is missing. Only when that does not hold,
+and for the other kinds of constraint, is the data scanned.
+
 Workers decode frames into whole leaves of the record store, which the
 loading thread files by pointer, and link a round's relationships into the
 adjacency lists leaf by leaf on every core. Each declared index is built split
 over the cores, and so is a constraint's scan of the existing data; a
 constraint on one property (other than a type constraint) reads each value in
 place. What a restart still does on one thread: reading the file and checking
-its checksum, and replaying the WAL tail. Replay applies about 85 MB of WAL a
+its checksum, and replaying the WAL tail. A named database's snapshot is read
+where its container stores it, while another thread copies the container into the
+work directory and syncs the copy; the open returns only once that copy is
+complete and the whole container was found intact. Replay applies about 85 MB of WAL a
 second; a named database checkpoints once its WAL reaches 64 MB or a quarter
-of the snapshot's size, whichever is larger, so a restart replays at most
+of the snapshot's size, whichever is larger, and when it is closed with more
+than a little log ([Checkpoint on close](wal.md#checkpoint-on-close)). So a
+clean restart replays next to nothing, and one after a crash at most
 about a quarter snapshot of WAL (`open_probe <dir> wal <MB>` measures it).
 Peak memory over the graph is a few rounds of frames (a few megabytes per core)
 and, while a uniqueness constraint is checked, 16 bytes per constrained entity.

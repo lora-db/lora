@@ -159,6 +159,18 @@ impl TxEvents {
         self.len == 0
     }
 
+    /// About the bytes the events take in the log.
+    pub fn encoded_bytes(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                // Written by a version that logged events one by one.
+                TxPart::Event(_) => 64,
+                TxPart::Batch(batch) => batch.encoded_bytes(),
+            })
+            .sum()
+    }
+
     /// Hand each event to `f`, in order, decoding it just before.
     pub fn for_each<E: From<WalError>>(
         self,

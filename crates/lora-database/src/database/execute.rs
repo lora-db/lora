@@ -223,7 +223,13 @@ where
             if let lora_ast::Statement::Query(lora_ast::Query::StandaloneCall(call)) =
                 &document.statement
             {
-                return check_row_count(self.execute_procedure_call(call, params)?, max_rows);
+                let _deadline_scope = DeadlineScope::enter(deadline);
+                let rows = self.execute_procedure_call(call, params)?;
+                // It may have given up waiting for its index.
+                if deadline.is_some_and(deadline_reached) {
+                    return Err(ExecutorError::QueryTimeout.into());
+                }
+                return check_row_count(rows, max_rows);
             }
         }
 

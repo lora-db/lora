@@ -102,7 +102,7 @@ pub(super) struct Composite {
     /// Each entity's current tuple. Maintenance re-derives an entity's
     /// tuple from its record and moves it, so several properties changed in
     /// one write cannot leave a stale entry behind.
-    by_id: super::id_map::CowIdMap<PropertyIndexKey>,
+    pub(super) by_id: super::id_map::CowIdMap<PropertyIndexKey>,
 }
 
 const COMPOSITE_PREFIX: &str = "\0composite";
@@ -322,9 +322,23 @@ impl SortedPropertyIndex {
         new
     }
 
+    /// Whether `label` has a composite scope on `components`.
+    pub(super) fn has_composite(&self, label: &str, components: &[String]) -> bool {
+        let property = composite_property(components);
+        self.by_scope
+            .get(&(label, property.as_str()) as &dyn ScopeKey)
+            .is_some_and(|scope| scope.composite.is_some())
+    }
+
     /// Add a composite scope on `components` for `label`, refcounted like
-    /// [`Self::add_scope`]. Returns whether it is new (and must be filled).
-    pub(super) fn add_composite_scope(&mut self, label: &str, components: &[String]) -> bool {
+    /// [`Self::add_scope`], holding `built`'s entries ([`build_composite`])
+    /// if it is new.
+    pub(super) fn add_built_composite(
+        &mut self,
+        label: &str,
+        components: &[String],
+        built: SortedScope,
+    ) {
         let entry = self
             .by_scope
             .entry(ScopedPropertyKey::new(
@@ -332,16 +346,11 @@ impl SortedPropertyIndex {
                 &composite_property(components),
             ))
             .or_default();
-        let new = entry.refcount == 0;
-        if new {
+        if entry.refcount == 0 {
             self.composites += 1;
-            entry.composite = Some(Box::new(Composite {
-                components: components.into(),
-                by_id: Default::default(),
-            }));
+            *entry = built;
         }
         entry.refcount = entry.refcount.saturating_add(1);
-        new
     }
 
     /// Whether `label` has a composite scope with `property` among its
@@ -541,6 +550,7 @@ impl SortedPropertyIndex {
 
     /// Index `id` under a whole value: its key and, for a list, each
     /// of its elements.
+    #[cfg(test)]
     pub(super) fn insert(&mut self, label: &str, property: &str, id: u64, value: &PropertyValue) {
         if let Some(scope) = self.by_scope.get_mut(&(label, property) as &dyn ScopeKey) {
             if let PropertyValue::String(s) = value {
@@ -556,37 +566,6 @@ impl SortedPropertyIndex {
                 }
             }
             insert_elements(scope, value, id);
-        }
-    }
-
-    /// Record `id` as holding a value with no key (see
-    /// [`SortedScope::unkeyed`]).
-    pub(super) fn insert_unkeyed(&mut self, label: &str, property: &str, id: u64) {
-        if let Some(scope) = self.by_scope.get_mut(&(label, property) as &dyn ScopeKey) {
-            scope.unkeyed.insert(id);
-        }
-    }
-
-    /// Index `id` under the string `value`, read from a record without
-    /// making it a key.
-    pub(super) fn insert_str(&mut self, label: &str, property: &str, id: u64, value: &str) {
-        if let Some(scope) = self.by_scope.get_mut(&(label, property) as &dyn ScopeKey) {
-            scope.strings.insert(value, id);
-        }
-    }
-
-    /// Index `id` under `key`, a value already made a key (from a record
-    /// view, without decoding the value first). Only for values with no
-    /// list elements: a list goes through [`Self::insert`].
-    pub(super) fn insert_key(
-        &mut self,
-        label: &str,
-        property: &str,
-        id: u64,
-        key: PropertyIndexKey,
-    ) {
-        if let Some(scope) = self.by_scope.get_mut(&(label, property) as &dyn ScopeKey) {
-            insert_id(scope, key, id);
         }
     }
 
@@ -917,12 +896,73 @@ fn element_key(value: &PropertyValue) -> Option<PropertyIndexKey> {
     }
 }
 
+/// A composite scope on `components` holding `tuples`: each entity, in id
+/// order, with its tuple ([`composite_key`]).
+pub(super) fn build_composite(
+    components: &[String],
+    tuples: Vec<(PropertyIndexKey, u64)>,
+) -> SortedScope {
+    let mut by_id = super::id_map::CowIdMap::default();
+    for (key, id) in &tuples {
+        by_id.insert(*id, key.clone());
+    }
+    SortedScope {
+        composite: Some(Box::new(Composite {
+            components: components.into(),
+            by_id,
+        })),
+        ..build_scope(tuples, ScratchVec::default(), Vec::new(), BTreeSet::new())
+    }
+}
+
+/// A string and the entity holding it, ordered by the string and then the
+/// entity, for [`build_scope`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct StrEntry<'a> {
+    /// The eight bytes of `key` after the prefix all keys share, as a
+    /// number: it settles most comparisons without reading either string
+    /// from its record. Compared first.
+    rank: u64,
+    key: &'a str,
+    id: u64,
+}
+
+impl<'a> StrEntry<'a> {
+    pub(super) fn new(key: &'a str, id: u64) -> Self {
+        Self { rank: 0, key, id }
+    }
+
+    /// Set every entry's rank.
+    fn rank(entries: &mut [Self]) {
+        let Some(first) = entries.first().map(|e| e.key.as_bytes()) else {
+            return;
+        };
+        let shared = entries.iter().fold(first.len(), |shared, entry| {
+            let key = entry.key.as_bytes();
+            if key.len() >= shared && key[..shared] == first[..shared] {
+                shared
+            } else {
+                super::str_postings::common_prefix(&first[..shared], key)
+            }
+        });
+        for entry in entries {
+            let rest = &entry.key.as_bytes()[shared..];
+            // Padded with zeros: a key ending here ranks with, or below,
+            // any that goes on, and a tie compares the keys.
+            let mut bytes = [0u8; 8];
+            let len = rest.len().min(8);
+            bytes[..len].copy_from_slice(&rest[..len]);
+            entry.rank = u64::from_be_bytes(bytes);
+        }
+    }
+}
+
 /// A scope's entries from every entity's `(value key, id)` and
 /// `(list element key, id)`, in any order: sorted (on every core when the
 /// build allows) and filed in key order, as many inserts would have.
 pub(super) fn build_scope(
     mut values: Vec<(PropertyIndexKey, u64)>,
-    mut strings: ScratchVec<(&str, u64)>,
+    mut strings: ScratchVec<StrEntry<'_>>,
     mut elements: Vec<(PropertyIndexKey, u64)>,
     unkeyed: BTreeSet<u64>,
 ) -> SortedScope {
@@ -930,12 +970,14 @@ pub(super) fn build_scope(
     {
         use rayon::slice::ParallelSliceMut;
         values.par_sort_unstable();
+        StrEntry::rank(strings.as_mut_slice());
         strings.as_mut_slice().par_sort_unstable();
         elements.par_sort_unstable();
     }
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
         values.sort_unstable();
+        StrEntry::rank(strings.as_mut_slice());
         strings.as_mut_slice().sort_unstable();
         elements.sort_unstable();
     }
@@ -966,12 +1008,12 @@ pub(super) fn build_scope(
         .all(|(k, _)| !matches!(k, PropertyIndexKey::String(_))));
     let mut packed = StrPostingsBuilder::default();
     let mut pairs = strings.as_slice().iter().peekable();
-    while let Some(&(key, first)) = pairs.next() {
-        let mut ids = IdSet::new(first);
-        while let Some(&(_, id)) = pairs.next_if(|(next, _)| *next == key) {
-            ids.insert(id);
+    while let Some(first) = pairs.next() {
+        let mut ids = IdSet::new(first.id);
+        while let Some(more) = pairs.next_if(|next| next.key == first.key) {
+            ids.insert(more.id);
         }
-        packed.push(key, ids);
+        packed.push(first.key, ids);
     }
     SortedScope {
         by_value: CowOrdMap::from_sorted(grouped(values)),
@@ -1278,5 +1320,36 @@ mod tests {
             idx.other_temporal_kind_ids("P", "age", &PropertyValue::Int(3)),
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn ranked_strings_sort_as_the_strings_do() {
+        let words = [
+            "",
+            "a",
+            "a\0",
+            "a\0\0",
+            "ab",
+            "abcdefgh",
+            "abcdefghi",
+            "abcdefgh\0",
+            "abcdefgz",
+            "é",
+            "\u{10ffff}",
+        ];
+        for prefix in ["", "ns:", "a-longer-namespace:"] {
+            let keys: Vec<String> = words.iter().map(|w| format!("{prefix}{w}")).collect();
+            let mut entries: Vec<StrEntry> = keys
+                .iter()
+                .rev()
+                .flat_map(|key| [StrEntry::new(key, 2), StrEntry::new(key, 1)])
+                .collect();
+            StrEntry::rank(&mut entries);
+            entries.sort_unstable();
+            let sorted: Vec<(&str, u64)> = entries.iter().map(|e| (e.key, e.id)).collect();
+            let mut expected = sorted.clone();
+            expected.sort_unstable();
+            assert_eq!(sorted, expected, "{prefix:?}");
+        }
     }
 }

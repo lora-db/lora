@@ -35,6 +35,7 @@ use super::constraint_catalog::{
 };
 use super::cow::KeyHasher;
 use super::index_catalog::StoredIndexEntity;
+use super::property_index::PropertyIndexKey;
 use super::InMemoryGraph;
 use crate::encoded::{StoredNode, StoredRel};
 use crate::types::{NodeId, Properties, PropertyValue, RelationshipId};
@@ -131,6 +132,48 @@ impl InMemoryGraph {
             StoredIndexEntity::Node => self.validate_existing_nodes_for_constraint(def),
             StoredIndexEntity::Relationship => self.validate_existing_rels_for_constraint(def),
         }
+    }
+
+    /// Whether the hash index backing `def` already shows that every
+    /// record in its scope satisfies it, so no scan is needed: a
+    /// uniqueness or key constraint on one property, whose index lists as
+    /// many entities under the label as the label has, each under a value
+    /// of its own. `false` says nothing: a record without the property (or
+    /// with a value no index holds) takes the scan, as does a repeat, which
+    /// the scan reports.
+    ///
+    /// Values the constraint counts as equal are equal, and equal values
+    /// have one index key, so distinct index keys are distinct to it.
+    pub(super) fn index_satisfies_constraint(&self, def: &ConstraintDefinition) -> bool {
+        let Some(key) = single_key(def).filter(|_| def.kind.requires_uniqueness()) else {
+            return false;
+        };
+        let label = def.label.as_str();
+        let indexes = self.indexes_read();
+        let (index, members) = match def.entity {
+            StoredIndexEntity::Node => (&indexes.node_properties, self.nodes_by_label.get(label)),
+            StoredIndexEntity::Relationship => (
+                &indexes.relationship_properties,
+                self.relationships_by_type.get(label),
+            ),
+        };
+        let Some(members) = members.map(|ids| ids.len()).filter(|len| *len > 0) else {
+            return true;
+        };
+        if !index.is_active(key) {
+            return false;
+        }
+        index
+            .scoped_values
+            .get(label)
+            .and_then(|values| values.get(key))
+            .is_some_and(|buckets| {
+                buckets.single.len() + buckets.exact.len() == members
+                    && buckets
+                        .exact
+                        .iter()
+                        .all(|(value, ids)| *value != PropertyIndexKey::Null && ids.len() == 1)
+            })
     }
 
     /// Scans the label's nodes only, and decodes only the constrained

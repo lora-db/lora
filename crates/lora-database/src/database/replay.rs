@@ -86,6 +86,7 @@ pub(crate) fn open_wal_into(
     truncate_corrupt_tail: bool,
 ) -> std::result::Result<Arc<Wal>, LoraError> {
     let mut applied = 0usize;
+    let mut replayed_bytes = 0u64;
     let mut failure = None;
     // The graph before the transaction streaming in parts, and the first
     // error applying them: it only counts if the transaction commits.
@@ -103,6 +104,9 @@ pub(crate) fn open_wal_into(
                 *failure = Some(err);
                 WalError::Malformed(message)
             };
+            if let ReplayStep::Partial(events) | ReplayStep::Commit(events) = &step {
+                replayed_bytes += events.encoded_bytes();
+            }
             match step {
                 ReplayStep::Partial(events) => {
                     if before.is_none() {
@@ -139,7 +143,11 @@ pub(crate) fn open_wal_into(
         },
     );
     match (opened, failure) {
-        (Ok(wal), _) => Ok(wal),
+        (Ok(wal), _) => {
+            // The next open replays this again unless a checkpoint covers it.
+            wal.add_uncovered_bytes(replayed_bytes);
+            Ok(wal)
+        }
         (Err(_), Some(err)) => Err(replay_error(err)),
         (Err(err), None) => Err(err.into()),
     }

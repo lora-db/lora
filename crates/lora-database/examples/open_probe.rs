@@ -7,10 +7,13 @@
 //! ```
 //!
 //! Opens `<dir>/probe.loradb` (as `sync_memory_probe build` writes it)
-//! `<runs>` times (default 3), timing each open and one `sync()`. With
-//! `wal <MB>` instead of `<runs>` it first writes updates until the WAL
-//! holds about that many megabytes, then times opens that replay it
-//! (without the `sync()`, which would checkpoint it away). Unlike
+//! `<runs>` times (default 3), timing each open, one `sync()` and the
+//! close, and in every other run instead of the `sync()` the first write,
+//! which waits for every index. With `wal <MB>` instead of `<runs>` it first
+//! writes updates until the WAL holds about that many megabytes, then times
+//! opens that replay it (without the `sync()`, which would checkpoint it away). With `close <MB>`
+//! it writes that many, closes with the default options, which checkpoint
+//! on close, and times that close and the next open. Unlike
 //! `sync_memory_probe` it keeps the system allocator: that probe's
 //! counting allocator updates two shared counters on every allocation,
 //! which serializes the threads a snapshot is decoded on.
@@ -27,6 +30,10 @@ fn main() {
         let mb: u64 = args[3].parse().expect("WAL megabytes");
         return replay(&dir, mb);
     }
+    if args.get(2).map(String::as_str) == Some("close") {
+        let mb: u64 = args[3].parse().expect("WAL megabytes");
+        return close(&dir, mb);
+    }
     let runs: usize = args.get(2).map_or(3, |n| n.parse().expect("run count"));
     for run in 1..=runs {
         let started = Instant::now();
@@ -38,14 +45,23 @@ fn main() {
         .unwrap();
         let opened = started.elapsed();
         let started = Instant::now();
-        db.sync().unwrap();
+        let step = if run % 2 == 1 {
+            db.sync().unwrap();
+            "sync"
+        } else {
+            db.execute("CREATE (n:OpenProbe) DELETE n", None).unwrap();
+            "write"
+        };
         let synced = started.elapsed();
+        let (nodes, relationships) = (db.node_count(), db.relationship_count());
+        let started = Instant::now();
+        drop(db);
         println!(
-            "run {run}: open {:>6.2} s   sync {:>6.2} s   ({} nodes, {} relationships)",
+            "run {run}: open {:>6.2} s   {step} {:>6.2} s   close {:>6.2} s   \
+             ({nodes} nodes, {relationships} relationships)",
             opened.as_secs_f64(),
             synced.as_secs_f64(),
-            db.node_count(),
-            db.relationship_count()
+            started.elapsed().as_secs_f64(),
         );
     }
 }
@@ -71,26 +87,7 @@ fn replay(dir: &std::path::Path, mb: u64) {
         options.compact_on_open_wal_bytes = u64::MAX;
         options
     };
-    {
-        let db = Database::open_named("probe", options()).unwrap();
-        let mut round = 0;
-        while wal_bytes(dir) < mb * 1024 * 1024 {
-            let start = (round * 50_000) % 3_000_000;
-            db.execute(
-                &format!(
-                    "MATCH (p:Place) WHERE p.key >= {start} AND p.key < {} SET p.a = p.a + 1, p.lat = p.lat + 0.5",
-                    start + 50_000
-                ),
-                None,
-            )
-            .unwrap();
-            round += 1;
-        }
-        println!(
-            "wrote {:.1} MB of WAL in {round} transactions",
-            wal_bytes(dir) as f64 / 1048576.0
-        );
-    }
+    write_wal(&Database::open_named("probe", options()).unwrap(), dir, mb);
     for run in 1..=2 {
         let started = Instant::now();
         let db = Database::open_named("probe", options()).unwrap();
@@ -100,4 +97,42 @@ fn replay(dir: &std::path::Path, mb: u64) {
             db.node_count()
         );
     }
+}
+
+/// Update nodes until the WAL has grown by about `mb` megabytes.
+fn write_wal(db: &Database<lora_database::InMemoryGraph>, dir: &std::path::Path, mb: u64) {
+    let target = wal_bytes(dir) + mb * 1024 * 1024;
+    let mut round = 0;
+    while wal_bytes(dir) < target {
+        let start = (round * 50_000) % 3_000_000;
+        db.execute(
+                &format!(
+                    "MATCH (p:Place) WHERE p.key >= {start} AND p.key < {} SET p.a = p.a + 1, p.lat = p.lat + 0.5",
+                    start + 50_000
+                ),
+                None,
+            )
+            .unwrap();
+        round += 1;
+    }
+    println!(
+        "wrote {:.1} MB of WAL in {round} transactions",
+        wal_bytes(dir) as f64 / 1048576.0
+    );
+}
+
+fn close(dir: &std::path::Path, mb: u64) {
+    let open = || {
+        let started = Instant::now();
+        let options = DatabaseOpenOptions::default().with_database_dir(dir);
+        let db = Database::open_named("probe", options).unwrap();
+        (db, started.elapsed().as_secs_f64())
+    };
+    let (db, _) = open();
+    write_wal(&db, dir, mb);
+    let started = Instant::now();
+    drop(db);
+    let closed = started.elapsed().as_secs_f64();
+    let (_db, opened) = open();
+    println!("close {closed:>6.2} s   next open {opened:>6.2} s");
 }

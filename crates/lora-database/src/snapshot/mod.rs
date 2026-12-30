@@ -150,15 +150,6 @@ pub(crate) fn write_graph_snapshot_file(
     Ok(info)
 }
 
-/// Decode the snapshot file at `path` straight into a graph.
-pub(crate) fn read_graph_snapshot_file(
-    path: &Path,
-    credentials: Option<&SnapshotCredentials>,
-) -> Result<(InMemoryGraph, SnapshotInfo), LoraError> {
-    let file = std::fs::File::open(path)?;
-    Ok(read_graph_snapshot(BufReader::new(file), credentials)?)
-}
-
 // ---------------------------------------------------------------------------
 // Database<InMemoryGraph> snapshot surface
 // ---------------------------------------------------------------------------
