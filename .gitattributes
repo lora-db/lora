@@ -49,3 +49,7 @@ apps/loradb.com/blog/**         linguist-documentation=true
 *.ttf      binary
 *.otf      binary
 *.pdf      binary
+
+# Databases written by older releases, opened by lora-database/tests/upgrade.rs.
+crates/lora-database/tests/fixtures/upgrade/**/app.loradb*    binary
+crates/lora-database/tests/fixtures/upgrade/**/app.loradb.wal/* binary

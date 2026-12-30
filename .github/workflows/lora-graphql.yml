@@ -148,7 +148,8 @@ jobs:
           (cd "$RUNNER_TEMP/pinned" && npm init -y >/dev/null && npm install "@loradb/lora-node@$range")
           rm -rf node_modules/@loradb/lora-node
           ln -s "$RUNNER_TEMP/pinned/node_modules/@loradb/lora-node" node_modules/@loradb/lora-node
-          node -p "'using @loradb/lora-node ' + require('@loradb/lora-node/package.json').version"
+          # By path: the package does not export its package.json.
+          node -p "'using @loradb/lora-node ' + require('./node_modules/@loradb/lora-node/package.json').version"
 
       - name: Vitest
         if: steps.pinned.outputs.available == 'true'

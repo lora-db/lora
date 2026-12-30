@@ -448,3 +448,54 @@ fn a_lookup_scans_while_another_builds_its_index() {
     assert_eq!(indexed, scanned);
     assert!(graph.indexes_read().node_properties.is_active("k"));
 }
+
+/// A composite scope filled at once holds what filing its entities one by
+/// one gives, and is kept by later writes and shared by a second index.
+#[test]
+fn a_composite_index_built_at_once_matches_the_one_by_one_build() {
+    let mut graph = InMemoryGraph::new();
+    let node = |i: u64| {
+        let mut properties = Properties::new();
+        if let Some(value) = value(i) {
+            properties.insert(intern("k"), value);
+        }
+        if !i.is_multiple_of(5) {
+            properties.insert(intern("n"), PropertyValue::Int((i % 40) as i64));
+        }
+        properties
+    };
+    for i in 0..3_000 {
+        graph.create_node(vec!["A".to_string()], node(i));
+    }
+    let components = ["k".to_string(), "n".to_string()];
+    let content = |graph: &InMemoryGraph| {
+        let registry = graph.sorted_indexes_read(StoredIndexEntity::Node);
+        let property = super::sorted_property_index::composite_property(&components);
+        let scope = &registry.by_scope[&ScopedPropertyKey::new("A", &property)];
+        let by_id = &scope.composite.as_ref().expect("composite").by_id;
+        let by_value: Vec<_> = scope
+            .by_value
+            .iter()
+            .map(|(key, ids)| (key.clone(), ids.to_vec()))
+            .collect();
+        let by_id: Vec<_> = by_id.iter().map(|(id, key)| (*id, key.clone())).collect();
+        (by_value, by_id)
+    };
+
+    let mut serial = InMemoryGraph::new();
+    serial.activate_composite_scope(StoredIndexEntity::Node, "A", &components);
+    for i in 0..3_000 {
+        serial.create_node(vec!["A".to_string()], node(i));
+    }
+    graph.activate_composite_scope(StoredIndexEntity::Node, "A", &components);
+    assert!(content(&graph).1.len() > 1_000);
+    assert_eq!(content(&graph), content(&serial));
+
+    // A second index on the same properties shares the scope.
+    graph.activate_composite_scope(StoredIndexEntity::Node, "A", &components);
+    for g in [&mut graph, &mut serial] {
+        g.delete_node(1);
+        g.create_node(vec!["A".to_string()], node(2));
+    }
+    assert_eq!(content(&graph), content(&serial));
+}

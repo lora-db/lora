@@ -92,6 +92,17 @@ impl<'a, S: GraphStorage> Executor<'a, S> {
             Ok(())
         }
     }
+
+    /// Fail when something on this thread stopped early on the deadline
+    /// without an operator noticing since (a lookup that gave up waiting
+    /// for its index, at the end of the plan): the rows are incomplete.
+    #[inline]
+    fn check_complete(&self) -> ExecResult<()> {
+        if crate::cancel::eval_tripped() {
+            return Err(ExecutorError::QueryTimeout);
+        }
+        Ok(())
+    }
 }
 
 impl<'a, S: GraphStorage> Executor<'a, S> {
@@ -198,6 +209,7 @@ impl<'a, S: GraphStorage> Executor<'a, S> {
         clear_eval_error();
 
         let rows = self.execute_node(plan, plan.root)?;
+        self.check_complete()?;
         if !plan_may_need_hydration(plan) {
             return Ok(rows);
         }
@@ -303,6 +315,7 @@ impl<'a, S: GraphStorage> Executor<'a, S> {
         clear_eval_error();
 
         let rows = self.execute_node_parallel_safe(plan, plan.root)?;
+        self.check_complete()?;
         if !plan_may_need_hydration(plan) {
             return Ok(rows);
         }

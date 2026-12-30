@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6,13 +7,56 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use lora_wal::WalError;
 
-use super::format::{extract_archive, SNAPSHOT_FILE_NAME, STAGED_SNAPSHOT_FILE_NAME};
+use super::format::{
+    extract_archive, stored_snapshot, SNAPSHOT_FILE_NAME, STAGED_SNAPSHOT_FILE_NAME,
+};
 use super::platform::{replace_file_atomic, sync_dir};
 
 static ARCHIVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn make_work_dir(archive_path: &Path) -> PathBuf {
     archive_path.with_extension("loradb.wal")
+}
+
+/// [`prepare_work_dir`], and what `read` makes of the database's snapshot.
+///
+/// A container is copied into the work directory and synced there before
+/// the open may rely on it. `read` does not wait for that: it gets the
+/// snapshot where the container stores it, while another thread copies.
+/// What it made is dropped if the copy fails, so a container that is
+/// damaged anywhere is refused as before.
+pub(super) fn prepare_and_read<T>(
+    archive_path: &Path,
+    work_dir: &Path,
+    max_archive_bytes: u64,
+    read: impl FnOnce(Option<io::Take<File>>) -> T,
+) -> Result<T, WalError> {
+    let prepare = || prepare_work_dir(archive_path, work_dir, max_archive_bytes);
+    let extracts = !has_wal_files(work_dir)?
+        && fs::metadata(archive_path).is_ok_and(|m| m.len() <= max_archive_bytes);
+    if let Some(snapshot) = extracts.then(|| stored_snapshot(archive_path)).flatten() {
+        return std::thread::scope(|scope| {
+            let copy = std::thread::Builder::new()
+                .name("lora-open".into())
+                .spawn_scoped(scope, prepare);
+            let Ok(copy) = copy else {
+                prepare()?;
+                return Ok(read(Some(snapshot)));
+            };
+            let made = read(Some(snapshot));
+            match copy.join() {
+                Ok(prepared) => prepared.map(|()| made),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+    }
+    prepare()?;
+    let snapshot = match File::open(work_dir.join(SNAPSHOT_FILE_NAME)) {
+        Ok(file) => Some(file.take(u64::MAX)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(read(snapshot))
 }
 
 /// Make `work_dir` hold the database's WAL segments and, when it has one,
@@ -256,4 +300,96 @@ fn has_wal_files(wal_dir: &Path) -> Result<bool, WalError> {
         return Ok(false);
     }
     Ok(sorted_wal_files(wal_dir)?.into_iter().next().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::format::write_archive_atomic;
+    use super::*;
+
+    /// A framed snapshot's first bytes, so the container stores it as is,
+    /// or a columnar one's, so it is compressed.
+    fn snapshot(format: u32) -> Vec<u8> {
+        let mut bytes = lora_snapshot::DATABASE_SNAPSHOT_MAGIC.to_vec();
+        bytes.extend_from_slice(&format.to_le_bytes());
+        bytes.extend_from_slice(&b"records".repeat(5_000));
+        bytes
+    }
+
+    struct Container {
+        dir: PathBuf,
+        archive: PathBuf,
+        work: PathBuf,
+    }
+
+    impl Container {
+        fn new(tag: &str, snapshot: Option<Vec<u8>>) -> Self {
+            let dir = std::env::temp_dir().join(format!("lora-read-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let source = dir.join("source");
+            fs::create_dir_all(&source).unwrap();
+            if let Some(snapshot) = snapshot {
+                fs::write(source.join(SNAPSHOT_FILE_NAME), snapshot).unwrap();
+            }
+            fs::write(source.join("0000000001.wal"), b"segment".repeat(100)).unwrap();
+            let archive = dir.join("app.loradb");
+            write_archive_atomic(&source, &archive, u64::MAX).unwrap();
+            let work = make_work_dir(&archive);
+            Self { dir, archive, work }
+        }
+
+        fn read(&self, max: u64) -> Result<Option<Vec<u8>>, WalError> {
+            prepare_and_read(&self.archive, &self.work, max, |snapshot| {
+                snapshot.map(|mut file| {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).unwrap();
+                    bytes
+                })
+            })
+        }
+    }
+
+    impl Drop for Container {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_is_read_however_the_container_stores_it() {
+        for (tag, format, in_place) in [("framed", 3, true), ("columnar", 2, false)] {
+            let bytes = snapshot(format);
+            let container = Container::new(tag, Some(bytes.clone()));
+            assert_eq!(stored_snapshot(&container.archive).is_some(), in_place);
+            assert_eq!(container.read(u64::MAX).unwrap().unwrap(), bytes, "{tag}");
+            // The work directory is complete, and a second open that finds
+            // it, as after a crash, reads the snapshot there.
+            assert_eq!(
+                fs::read(container.work.join(SNAPSHOT_FILE_NAME)).unwrap(),
+                bytes
+            );
+            fs::remove_file(&container.archive).unwrap();
+            assert_eq!(container.read(u64::MAX).unwrap().unwrap(), bytes, "{tag}");
+        }
+        let none = Container::new("none", None);
+        assert_eq!(none.read(u64::MAX).unwrap(), None);
+    }
+
+    /// The snapshot may be read before the rest of the container is: a
+    /// container damaged after it is still refused, and leaves nothing.
+    #[test]
+    fn a_container_damaged_after_its_snapshot_is_refused() {
+        let container = Container::new("damaged", Some(snapshot(3)));
+        let whole = fs::read(&container.archive).unwrap();
+        assert!(container.read(whole.len() as u64 - 1).is_err(), "too large");
+        let mut flipped = whole.clone();
+        let near_end = whole.len() - 40;
+        flipped[near_end] ^= 1;
+        for damaged in [&flipped[..], &whole[..whole.len() - 4]] {
+            fs::write(&container.archive, damaged).unwrap();
+            assert!(stored_snapshot(&container.archive).is_some());
+            assert!(container.read(u64::MAX).is_err());
+            assert!(!container.work.exists());
+        }
+    }
 }

@@ -13,7 +13,8 @@
 //!          value dictionary: strings         (as names)
 //!                            u64 count, then per key: u32 key number, u8 state, u16 misses
 //!          frame*                            node frames, then relationship frames,
-//!                                            then one catalog frame
+//!                                            then one catalog frame,
+//!                                            then link frames (version 2)
 //!          u8 0                              end
 //! frame:   u8 kind, u64 records, u64 raw length, u64 stored length, stored bytes
 //! ```
@@ -30,15 +31,25 @@
 //!                | 5 string (length, UTF-8) | 6 other (length, `lora_store::codec` bytes)
 //! catalog:       index definitions, constraint definitions, vector index
 //!                trailer, each u64 length + bytes as in format 2
+//! links:         number of the vector index in the trailer, then per node of
+//!                its HNSW graph: id (as a node's), layer count, then per layer
+//!                a count and the linked ids (zigzag, each as the step from the
+//!                one before, the first from the node's own id)
 //! ```
+//!
+//! Version 1 keeps an HNSW index whole in the trailer, as JSON with a copy
+//! of every vector. Version 2 leaves only its options there: the links
+//! follow in frames of their own and the vectors are the records'. A graph
+//! without an HNSW index is written as version 1, which releases before
+//! 0.37 read.
 //!
 //! Names are numbered as the graph numbers them ([`SnapshotNames`]), so a
 //! writer copies the numbers out of the stored records, and a reader
 //! primes the graph it builds with the same names and encodes each frame
 //! into the stored form on a worker thread
-//! ([`lora_store::SnapshotEncoder`]). The builder's thread only files the
-//! encoded records, in frame order, while the workers decode the next
-//! frames.
+//! ([`lora_store::SnapshotEncoder`]). One thread at a time files the
+//! encoded records, in frame order, while others decode the next frames
+//! and the caller reads the frames after those.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -52,8 +63,9 @@ use lora_store::codec::{
 };
 use lora_store::scratch::ScratchBytes;
 use lora_store::{
-    InMemoryGraph, Name, NodeBatch, PropertyValue, RelationshipBatch, SnapshotEncoder,
-    SnapshotGraphBuilder, SnapshotNames, ValueDictionary, ValueKeyState, ValueRef,
+    HnswNodeSnapshot, InMemoryGraph, Name, NodeBatch, PropertyValue, RelationshipBatch,
+    SnapshotCatalogs, SnapshotEncoder, SnapshotGraphBuilder, SnapshotNames, ValueDictionary,
+    ValueKeyState, ValueRef, VectorBackendSnapshot, VectorIndexSnapshot,
 };
 
 use crate::errors::{Result, SnapshotCodecError};
@@ -63,11 +75,14 @@ use crate::options::Compression;
 
 /// Version of the framed body, inside envelope format 3.
 pub(crate) const CHUNKED_BODY_VERSION: u32 = 1;
+/// Version of a framed body with HNSW links in frames of their own.
+pub(crate) const CHUNKED_BODY_VERSION_LINKS: u32 = 2;
 
 const FRAME_END: u8 = 0;
 const FRAME_NODES: u8 = 1;
 const FRAME_RELATIONSHIPS: u8 = 2;
 const FRAME_CATALOG: u8 = 3;
+const FRAME_LINKS: u8 = 4;
 
 /// Ids a frame covers. A frame of 4,096 typical records is a hundred
 /// kilobytes or two: enough to amortize a frame's cost, small enough that
@@ -285,6 +300,29 @@ impl<'a> Cursor<'a> {
             out.push((key, value));
         }
         Ok(())
+    }
+
+    /// The links of the HNSW node `id`. Whether they form a graph is for
+    /// the index that takes them to check.
+    fn links(&mut self, id: u64) -> Result<HnswNodeSnapshot> {
+        let layers = self.count()?;
+        let mut neighbors = Vec::new();
+        for _ in 0..layers {
+            let count = self.count()?;
+            let mut layer = Vec::with_capacity(count);
+            let mut link = id;
+            for _ in 0..count {
+                link = link.wrapping_add(unzigzag(self.varint()?) as u64);
+                layer.push(link);
+            }
+            neighbors.push(layer);
+        }
+        Ok(HnswNodeSnapshot {
+            id,
+            level: layers.saturating_sub(1),
+            vector: None,
+            neighbors,
+        })
     }
 
     /// The next record id: the first of a frame whole, then the step from
@@ -551,6 +589,35 @@ fn write_names(out: &mut impl Write, names: &SnapshotNames) -> Result<()> {
     Ok(())
 }
 
+/// Frames of the links of `nodes`, part of the vector index numbered
+/// `index` in the trailer.
+fn link_frames(
+    index: usize,
+    nodes: &[HnswNodeSnapshot],
+    compression: Compression,
+) -> Result<Vec<Frame>> {
+    let mut sink = FrameSink::new(FRAME_LINKS, compression);
+    let mut last = None;
+    for node in nodes {
+        if last.is_none() {
+            push_varint(&mut sink.raw, index as u64);
+        }
+        sink.start_record(node.id, &mut last);
+        let raw = &mut sink.raw;
+        push_varint(raw, node.neighbors.len() as u64);
+        for layer in &node.neighbors {
+            push_varint(raw, layer.len() as u64);
+            let mut from = node.id;
+            for &link in layer {
+                push_varint(raw, zigzag(link.wrapping_sub(from) as i64));
+                from = link;
+            }
+        }
+        sink.end_record(&mut last)?;
+    }
+    sink.finish()
+}
+
 /// Write `graph` as a framed body. Frames are built and compressed on
 /// every core, a round at a time, while this thread writes the round
 /// before.
@@ -559,8 +626,32 @@ pub(crate) fn write_chunked_body<W: Write>(
     graph: &InMemoryGraph,
     compression: Compression,
 ) -> Result<Counts> {
-    let catalogs = graph.snapshot_catalogs();
-    put_u32(out, CHUNKED_BODY_VERSION)?;
+    let mut catalogs = graph.snapshot_catalogs();
+    let links: Vec<Vec<HnswNodeSnapshot>> = catalogs
+        .vector_indexes
+        .iter_mut()
+        .map(|index| match &mut index.data {
+            VectorBackendSnapshot::Hnsw(saved) => std::mem::take(&mut saved.nodes),
+        })
+        .collect();
+    write_body(out, graph, &catalogs, &links, compression)
+}
+
+/// [`write_chunked_body`], with the links of each vector index of
+/// `catalogs`; none makes a version 1 body.
+fn write_body<W: Write>(
+    out: &mut W,
+    graph: &InMemoryGraph,
+    catalogs: &SnapshotCatalogs,
+    links: &[Vec<HnswNodeSnapshot>],
+    compression: Compression,
+) -> Result<Counts> {
+    let version = if links.is_empty() {
+        CHUNKED_BODY_VERSION
+    } else {
+        CHUNKED_BODY_VERSION_LINKS
+    };
+    put_u32(out, version)?;
     put_u64(out, catalogs.next_node_id)?;
     put_u64(out, catalogs.next_rel_id)?;
     write_names(out, &graph.snapshot_names())?;
@@ -619,7 +710,12 @@ pub(crate) fn write_chunked_body<W: Write>(
     }
 
     let mut trailer = Vec::new();
-    write_trailers(&mut trailer, &catalogs)?;
+    write_trailers(&mut trailer, catalogs)?;
+    if trailer.len() as u64 > MAX_FRAME_RAW {
+        return Err(SnapshotCodecError::Encode(format!(
+            "the index and constraint definitions take more than {MAX_FRAME_RAW} bytes"
+        )));
+    }
     let (raw_len, stored) = compress_frame(trailer, compression)?;
     write_frame(
         out,
@@ -630,6 +726,25 @@ pub(crate) fn write_chunked_body<W: Write>(
             stored,
         },
     )?;
+    let parts: Vec<(usize, &[HnswNodeSnapshot])> = links
+        .iter()
+        .enumerate()
+        .flat_map(|(index, nodes)| {
+            nodes
+                .chunks(IDS_PER_FRAME as usize)
+                .map(move |part| (index, part))
+        })
+        .collect();
+    for parts in parts.chunks(round) {
+        let built = map_all(parts.to_vec(), |(index, nodes)| {
+            link_frames(index, nodes, compression)
+        });
+        for frames in built {
+            for frame in frames? {
+                write_frame(out, &frame)?;
+            }
+        }
+    }
     out.write_all(&[FRAME_END])?;
     Ok(counts)
 }
@@ -650,6 +765,13 @@ struct StoredFrame {
 enum Decoded {
     Nodes(NodeBatch),
     Relationships(RelationshipBatch),
+    Links(Links),
+}
+
+/// Part of the HNSW graph of the vector index numbered `index`.
+struct Links {
+    index: u64,
+    nodes: Vec<HnswNodeSnapshot>,
 }
 
 fn inflate(frame: &StoredFrame, compression: Compression) -> Result<ScratchBytes> {
@@ -804,6 +926,16 @@ fn decode_frame(
             }
             Decoded::Nodes(batch)
         }
+        FRAME_LINKS => {
+            let index = cursor.varint()?;
+            let mut nodes = Vec::with_capacity(records.min(MAX_PREALLOC / 64));
+            for _ in 0..records {
+                let id = cursor.id(last)?;
+                last = Some(id);
+                nodes.push(cursor.links(id)?);
+            }
+            Decoded::Links(Links { index, nodes })
+        }
         _ => {
             let mut batch = encoder.relationship_batch(records);
             for _ in 0..records {
@@ -867,18 +999,49 @@ fn read_names<R: Read>(body: &mut BodyStream<R>) -> Result<SnapshotNames> {
     })
 }
 
-/// What [`read_round`] read: record frames, and whether the body ended.
+/// A version 1 catalog over [`MAX_FRAME_RAW`], without its vector index
+/// trailer. Releases before 0.37 wrote every HNSW vector there as JSON and
+/// checked no limit, so they saved databases (100,000 vectors of 1,536
+/// dimensions, say) they then refused to open. The definitions come
+/// first and are small; the indexes are built from the records again.
+fn oversized_catalog(frame: &StoredFrame, compression: Compression) -> Result<Vec<u8>> {
+    let mut stored = frame.stored.as_slice();
+    let error = |e: std::io::Error| SnapshotCodecError::Decode(format!("snapshot frame: {e}"));
+    let inflated: Box<dyn Read + '_> = match compression {
+        Compression::None => Box::new(&mut stored),
+        Compression::Gzip { .. } => Box::new(DeflateDecoder::new(&mut stored)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Compression::Zstd { .. } => {
+            Box::new(zstd::stream::read::Decoder::with_buffer(&mut stored).map_err(error)?)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Compression::Zstd { .. } => Box::new(
+            ruzstd::streaming_decoder::StreamingDecoder::new(&mut stored)
+                .map_err(|e| error(std::io::Error::other(e.to_string())))?,
+        ),
+    };
+    let mut sections = BodyStream::new(inflated.take(MAX_FRAME_RAW));
+    let mut catalog = Vec::new();
+    put_bytes(&mut catalog, &sections.bytes()?)?;
+    put_bytes(&mut catalog, &sections.bytes()?)?;
+    put_bytes(&mut catalog, &[])?;
+    Ok(catalog)
+}
+
+/// What [`read_round`] read: frames, and whether the body ended.
 struct Round {
     frames: Vec<StoredFrame>,
     catalog: Option<Vec<u8>>,
     ended: bool,
 }
 
-/// Read up to `limit` record frames, stopping early at the catalog frame
-/// (which is read too) or the end. `last_kind` enforces the order: node
-/// frames, then relationship frames, then the catalog.
+/// Read up to `limit` frames besides the catalog (which is read too),
+/// stopping early at the end. `last_kind` enforces the order: node frames,
+/// then relationship frames, then the catalog, then, in a `version` 2
+/// body, link frames.
 fn read_round<R: Read>(
     body: &mut BodyStream<R>,
+    version: u32,
     limit: usize,
     last_kind: &mut u8,
     compression: Compression,
@@ -892,7 +1055,7 @@ fn read_round<R: Read>(
     while round.frames.len() < limit && raw_bytes < ROUND_RAW_BUDGET {
         let kind = body.u8()?;
         if kind == FRAME_END {
-            if *last_kind != FRAME_CATALOG {
+            if *last_kind < FRAME_CATALOG {
                 return Err(SnapshotCodecError::Decode(
                     "snapshot body ends without its catalog".into(),
                 ));
@@ -900,12 +1063,20 @@ fn read_round<R: Read>(
             round.ended = true;
             break;
         }
-        if !(FRAME_NODES..=FRAME_CATALOG).contains(&kind) {
+        let last_known = if version == CHUNKED_BODY_VERSION {
+            FRAME_CATALOG
+        } else {
+            FRAME_LINKS
+        };
+        if !(FRAME_NODES..=last_known).contains(&kind) {
             return Err(SnapshotCodecError::Decode(format!(
                 "invalid snapshot frame kind {kind}"
             )));
         }
-        if kind < *last_kind || *last_kind == FRAME_CATALOG {
+        let out_of_order = kind < *last_kind
+            || (kind == FRAME_CATALOG && *last_kind == FRAME_CATALOG)
+            || (kind == FRAME_LINKS && *last_kind < FRAME_CATALOG);
+        if out_of_order {
             return Err(SnapshotCodecError::Decode(
                 "snapshot frames are out of order".into(),
             ));
@@ -913,12 +1084,13 @@ fn read_round<R: Read>(
         *last_kind = kind;
         let records = body.u64()?;
         let raw_len = body.u64()?;
-        if raw_len > MAX_FRAME_RAW {
+        let oversized = raw_len > MAX_FRAME_RAW;
+        if oversized && !(kind == FRAME_CATALOG && version == CHUNKED_BODY_VERSION) {
             return Err(SnapshotCodecError::Decode(format!(
                 "snapshot frame claims {raw_len} bytes, more than {MAX_FRAME_RAW}"
             )));
         }
-        raw_bytes += raw_len;
+        raw_bytes = raw_bytes.saturating_add(raw_len);
         let stored = body.bytes()?;
         let frame = StoredFrame {
             kind,
@@ -927,7 +1099,11 @@ fn read_round<R: Read>(
             stored,
         };
         if kind == FRAME_CATALOG {
-            round.catalog = Some(inflate(&frame, compression)?.to_vec());
+            round.catalog = Some(if oversized {
+                oversized_catalog(&frame, compression)?
+            } else {
+                inflate(&frame, compression)?.to_vec()
+            });
             continue;
         }
         round.frames.push(frame);
@@ -936,8 +1112,13 @@ fn read_round<R: Read>(
 }
 
 /// File a round's decoded frames in order. The relationship frames go
-/// together, so their adjacency is linked in one parallel pass.
-fn install(builder: &mut SnapshotGraphBuilder, decoded: Vec<Result<Decoded>>) -> Result<()> {
+/// together, so their adjacency is linked in one parallel pass. HNSW links
+/// are kept in `links` until the records are all there.
+fn install(
+    builder: &mut SnapshotGraphBuilder,
+    links: &mut Vec<Links>,
+    decoded: Vec<Result<Decoded>>,
+) -> Result<()> {
     let mut relationships = Vec::new();
     for batch in decoded {
         match batch? {
@@ -947,6 +1128,7 @@ fn install(builder: &mut SnapshotGraphBuilder, decoded: Vec<Result<Decoded>>) ->
                 builder.push_nodes(batch).map_err(store_error)?;
             }
             Decoded::Relationships(batch) => relationships.push(batch),
+            Decoded::Links(part) => links.push(part),
         }
     }
     if !relationships.is_empty() {
@@ -958,14 +1140,14 @@ fn install(builder: &mut SnapshotGraphBuilder, decoded: Vec<Result<Decoded>>) ->
 }
 
 /// Read a framed body, after its version, into a graph builder. The
-/// frames of one round decode on the thread pool while this thread files
-/// the round before and reads the round after.
+/// frames of one round decode on the thread pool, and the round before is
+/// filed there, while this thread reads the round after.
 pub(crate) fn read_chunked_body<R: Read>(
     body: &mut BodyStream<R>,
     compression: Compression,
 ) -> Result<LoadedBody> {
     let version = body.u32()?;
-    if version != CHUNKED_BODY_VERSION {
+    if !matches!(version, CHUNKED_BODY_VERSION | CHUNKED_BODY_VERSION_LINKS) {
         return Err(SnapshotCodecError::Decode(format!(
             "unsupported framed snapshot body version {version}"
         )));
@@ -983,15 +1165,16 @@ pub(crate) fn read_chunked_body<R: Read>(
         map_all(frames, |frame| decode_frame(&encoder, frame, compression))
     };
 
+    let mut links = Vec::new();
     let mut catalog = None;
-    let first = read_round(body, limit, &mut last_kind, compression)?;
+    let first = read_round(body, version, limit, &mut last_kind, compression)?;
     let mut ended = first.ended;
     catalog = first.catalog.or(catalog);
     let mut ready = decode(first.frames);
     let mut queued = if ended {
         Vec::new()
     } else {
-        let round = read_round(body, limit, &mut last_kind, compression)?;
+        let round = read_round(body, version, limit, &mut last_kind, compression)?;
         ended = round.ended;
         catalog = round.catalog.or(catalog);
         round.frames
@@ -1001,10 +1184,14 @@ pub(crate) fn read_chunked_body<R: Read>(
         let (decoded, (installed, round)) = overlap(
             || decode(queued),
             || {
-                let installed = install(&mut builder, std::mem::take(&mut ready));
-                let round = (!ended && installed.is_ok())
-                    .then(|| read_round(body, limit, &mut last_kind, compression));
-                (installed, round)
+                let ready = std::mem::take(&mut ready);
+                overlap(
+                    || install(&mut builder, &mut links, ready),
+                    || {
+                        (!ended)
+                            .then(|| read_round(body, version, limit, &mut last_kind, compression))
+                    },
+                )
             },
         );
         installed?;
@@ -1038,12 +1225,21 @@ pub(crate) fn read_chunked_body<R: Read>(
         .map_err(|e| SnapshotCodecError::Decode(format!("constraint catalog: {e}")))?;
     let vector_bytes = trailer.bytes()?;
     trailer.expect_end()?;
-    let vector_indexes = if vector_bytes.is_empty() {
+    let mut vector_indexes: Vec<VectorIndexSnapshot> = if vector_bytes.is_empty() {
         Vec::new()
     } else {
         serde_json::from_slice(&vector_bytes)
             .map_err(|e| SnapshotCodecError::Decode(format!("vector index trailer: {e}")))?
     };
+    for Links { index, nodes } in links {
+        let index = usize::try_from(index)
+            .ok()
+            .and_then(|index| vector_indexes.get_mut(index))
+            .ok_or_else(|| SnapshotCodecError::Decode("links of an unknown vector index".into()))?;
+        match &mut index.data {
+            VectorBackendSnapshot::Hnsw(saved) => saved.nodes.extend(nodes),
+        }
+    }
     Ok(LoadedBody {
         builder,
         indexes,
@@ -1179,9 +1375,175 @@ mod tests {
         .unwrap();
         let mut stream = BodyStream::new(body.as_slice());
         let mut last_kind = FRAME_NODES;
-        let err = read_round(&mut stream, 4, &mut last_kind, Compression::None)
-            .err()
-            .expect("an oversized frame is refused");
+        let err = read_round(
+            &mut stream,
+            CHUNKED_BODY_VERSION_LINKS,
+            4,
+            &mut last_kind,
+            Compression::None,
+        )
+        .err()
+        .expect("an oversized frame is refused");
         assert!(err.to_string().contains("claims"), "{err}");
+    }
+
+    const CODECS: [Compression; 3] = [
+        Compression::None,
+        Compression::Gzip { level: 1 },
+        Compression::Zstd { level: 3 },
+    ];
+
+    /// Vectors under an HNSW index, one of them updated after, so that a
+    /// build from the records gives another graph than the one saved.
+    fn hnsw_graph() -> InMemoryGraph {
+        use lora_store::{
+            GraphStorageMut, IndexConfigValue, IndexRequest, LoraVector, Properties, RawCoordinate,
+            StoredIndexEntity, StoredIndexKind, VectorCoordinateType,
+        };
+        let vector = |seed: i64| {
+            let coords = (0..8)
+                .map(|d| RawCoordinate::Float(((seed * 31 + d * 17) % 97 - 48) as f64 / 48.0))
+                .collect();
+            PropertyValue::Vector(
+                LoraVector::try_new(coords, 8, VectorCoordinateType::Float32).unwrap(),
+            )
+        };
+        let mut graph = InMemoryGraph::new();
+        for (name, label) in [("empty", "None"), ("emb", "Doc")] {
+            let request = IndexRequest {
+                explicit_name: Some(name.into()),
+                kind: StoredIndexKind::Vector,
+                entity: StoredIndexEntity::Node,
+                label: Some(label.into()),
+                additional_labels: Vec::new(),
+                properties: vec!["emb".into()],
+                options: [(
+                    "vector.indexProvider".to_string(),
+                    IndexConfigValue::String("hnsw".into()),
+                )]
+                .into(),
+            };
+            graph.create_index(request, false).unwrap();
+        }
+        for seed in 0..5_000 {
+            let mut properties = Properties::new();
+            properties.insert("emb".into(), vector(seed));
+            graph.create_node(vec!["Doc".into()], properties);
+        }
+        graph.set_node_property(4, "emb".into(), vector(9_000));
+        graph
+    }
+
+    fn read(body: &[u8], compression: Compression) -> Result<InMemoryGraph> {
+        read_chunked_body(&mut BodyStream::new(body), compression)?.finish()
+    }
+
+    /// A body as releases before 0.37 wrote it: vectors and links in the
+    /// trailer, as JSON.
+    fn version_1_body(graph: &InMemoryGraph, compression: Compression) -> Vec<u8> {
+        let mut catalogs = graph.snapshot_catalogs();
+        catalogs.vector_indexes = graph.snapshot_payload().vector_indexes;
+        let mut body = Vec::new();
+        write_body(&mut body, graph, &catalogs, &[], compression).unwrap();
+        body
+    }
+
+    #[test]
+    fn hnsw_links_round_trip_in_frames_without_their_vectors() {
+        let graph = hnsw_graph();
+        for compression in CODECS {
+            let mut body = Vec::new();
+            write_chunked_body(&mut body, &graph, compression).unwrap();
+            assert_eq!(body[..4], CHUNKED_BODY_VERSION_LINKS.to_le_bytes());
+            let restored = read(&body, compression).unwrap();
+            assert_eq!(restored.snapshot_payload(), graph.snapshot_payload());
+            let old = version_1_body(&graph, compression);
+            assert!(body.len() < old.len(), "{} {}", body.len(), old.len());
+        }
+    }
+
+    #[test]
+    fn a_version_1_body_restores_its_json_links() {
+        let graph = hnsw_graph();
+        for compression in CODECS {
+            let body = version_1_body(&graph, compression);
+            assert_eq!(body[..4], CHUNKED_BODY_VERSION.to_le_bytes());
+            let restored = read(&body, compression).unwrap();
+            assert_eq!(restored.snapshot_payload(), graph.snapshot_payload());
+        }
+    }
+
+    /// What a version 1 catalog too large to hold still gives: every
+    /// definition, and no saved vector index.
+    #[test]
+    fn an_oversized_version_1_catalog_keeps_its_definitions() {
+        let catalogs = hnsw_graph().snapshot_catalogs();
+        let mut trailer = Vec::new();
+        write_trailers(&mut trailer, &catalogs).unwrap();
+        for compression in CODECS {
+            let catalog = oversized_catalog(&frame(&trailer, compression), compression).unwrap();
+            let mut sections = BodyStream::new(catalog.as_slice());
+            let indexes = decode_index_definitions(&sections.bytes().unwrap()).unwrap();
+            assert_eq!(indexes, catalogs.indexes, "{compression:?}");
+            decode_constraint_definitions(&sections.bytes().unwrap()).unwrap();
+            assert!(sections.bytes().unwrap().is_empty());
+            sections.expect_end().unwrap();
+        }
+    }
+
+    /// Link frames come after the catalog, in version 2, for an index the
+    /// catalog has; links that form no graph cost a rebuild, not the open.
+    #[test]
+    fn misplaced_link_frames_are_refused_and_wrong_links_rebuilt() {
+        let graph = hnsw_graph();
+        let none = Compression::None;
+        let body_with = |links: &[Vec<HnswNodeSnapshot>]| {
+            let mut catalogs = graph.snapshot_catalogs();
+            for index in &mut catalogs.vector_indexes {
+                let VectorBackendSnapshot::Hnsw(saved) = &mut index.data;
+                saved.nodes.clear();
+            }
+            let mut body = Vec::new();
+            write_body(&mut body, &graph, &catalogs, links, none).unwrap();
+            body
+        };
+        let node = HnswNodeSnapshot {
+            id: 1,
+            level: 0,
+            vector: None,
+            neighbors: vec![vec![u64::MAX, 0]],
+        };
+
+        let unknown = body_with(&[vec![], vec![], vec![node.clone()]]);
+        let error = read(&unknown, none).unwrap_err().to_string();
+        assert!(error.contains("unknown vector index"), "{error}");
+
+        let mut old_version = body_with(&[vec![node.clone()]]);
+        old_version[..4].copy_from_slice(&CHUNKED_BODY_VERSION.to_le_bytes());
+        let error = read(&old_version, none).unwrap_err().to_string();
+        assert!(error.contains("frame kind 4"), "{error}");
+
+        let mut early = Vec::new();
+        for frame in link_frames(0, std::slice::from_ref(&node), none).unwrap() {
+            write_frame(&mut early, &frame).unwrap();
+        }
+        let mut last = FRAME_NODES;
+        let mut stream = BodyStream::new(early.as_slice());
+        let error = read_round(&mut stream, CHUNKED_BODY_VERSION_LINKS, 4, &mut last, none)
+            .err()
+            .expect("links before the catalog are refused");
+        assert!(error.to_string().contains("out of order"), "{error}");
+
+        let restored = read(&body_with(&[vec![node.clone()], vec![node]]), none).unwrap();
+        let payload = restored.snapshot_payload();
+        assert_eq!(payload.nodes, graph.snapshot_payload().nodes);
+        let sizes: Vec<usize> = payload
+            .vector_indexes
+            .iter()
+            .map(|index| match &index.data {
+                VectorBackendSnapshot::Hnsw(saved) => saved.nodes.len(),
+            })
+            .collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 5_000);
     }
 }

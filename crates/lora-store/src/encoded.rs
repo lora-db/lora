@@ -1324,6 +1324,6 @@ mod tests {
             properties: props(&[("w", PropertyValue::Int(7))]),
         };
         // 3 + 3 (endpoints) + 1 (type) + 1 (count) + 1 + 1 + 1 (property).
-        assert_eq!(encode_rel(&rel, &mut dicts).as_slice().len(), 11);
+        assert_eq!(encode_rel(&rel, &mut dicts).len(), 11);
     }
 }

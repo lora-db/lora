@@ -26,6 +26,7 @@ pub(crate) fn check_parameter_values(
 mod execute;
 mod explain;
 mod graph_api;
+mod index_builder;
 mod occ;
 mod procedures;
 mod profile;
@@ -189,6 +190,24 @@ pub struct Database<S> {
     /// Checkpoints by WAL growth on WAL-backed databases. Declared last so
     /// the fields above drop first; it holds the WAL and archive too.
     pub(crate) auto_checkpoint: Option<Arc<crate::wal::auto_checkpoint::AutoCheckpoint>>,
+    /// Builds the indexes a large graph was opened without. Writers wait
+    /// for it ([`Self::await_indexes`]).
+    pub(crate) index_build: Option<index_builder::IndexBuilder>,
+}
+
+impl<S> Database<S> {
+    /// Wait, until `deadline` when there is one, for the indexes an open
+    /// left to build, and fail when they show the graph must not be written
+    /// to. Every write starts with this, before it takes the writer lock.
+    pub(crate) fn await_indexes(&self, deadline: Option<web_time::Instant>) -> Result<()> {
+        if let Some(indexes) = &self.index_build {
+            if !indexes.wait(deadline) {
+                return Err(lora_executor::ExecutorError::WriterLockTimeout.into());
+            }
+            indexes.check()?;
+        }
+        Ok(())
+    }
 }
 
 impl<S> Drop for Database<S> {
@@ -199,6 +218,18 @@ impl<S> Drop for Database<S> {
         // Let a running automatic checkpoint finish before the WAL closes.
         if let Some(auto) = &self.auto_checkpoint {
             auto.shutdown();
+        }
+        if let Some(indexes) = &self.index_build {
+            // The live store, this handle and the build itself hold the
+            // graph. Anyone else may still query it, and needs its indexes.
+            let graph = self.store.load_full();
+            indexes.finish(Arc::strong_count(&graph) <= 3);
+        }
+        // Not while a panic unwinds: what was going on is unknown.
+        if let Some(auto) = self.auto_checkpoint.as_ref() {
+            if !std::thread::panicking() {
+                auto.checkpoint_on_close();
+            }
         }
     }
 }

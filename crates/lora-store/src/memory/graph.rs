@@ -41,7 +41,9 @@ use super::secondary_index_maintenance::SecondaryIndexMutation;
 use super::sorted_property_index::{composite_property, SortedPropertyIndex};
 use super::stats::GraphStats;
 use super::text_index::TrigramRegistry;
-use super::vector_index::{VectorIndexProvider, VectorIndexRegistry, VectorSimilarity};
+use super::vector_index::{
+    VectorIndexProvider, VectorIndexRegistry, VectorIndexSnapshot, VectorSimilarity,
+};
 use crate::dict::Dicts;
 use crate::encoded::{self, Scratch, StoredNode, StoredRel};
 use crate::{NodeRef, RelRef};
@@ -136,6 +138,10 @@ pub struct InMemoryGraph {
     /// skip taking the catalog lock in that case.
     pub(super) active_constraints: AtomicUsize,
 
+    /// Indexes a restore left to build, or had left: see
+    /// [`super::index_build`].
+    pub(super) index_build: Option<Arc<super::index_build::IndexBuild>>,
+
     /// Optional mutation observer. When `Some`, every committed mutation
     /// fans out to this recorder *after* the in-memory state has been
     /// updated. The recorder is not part of the graph's identity, so Clone
@@ -195,6 +201,9 @@ impl std::fmt::Debug for InMemoryGraph {
 
 impl Clone for InMemoryGraph {
     fn clone(&self) -> Self {
+        // A clone may be written to, and its indexes would not follow a
+        // build that is still filling this graph's.
+        self.await_indexes();
         // Deliberately drop the recorder on clone: a cloned store is a
         // separate identity; it should not silently share the observer.
         Self {
@@ -214,6 +223,7 @@ impl Clone for InMemoryGraph {
             distinct_stats: self.distinct_stats.clone(),
             constraint_catalog: share(&self.constraint_catalog),
             active_constraints: AtomicUsize::new(self.active_constraint_count()),
+            index_build: self.index_build.clone(),
             recorder: None,
             deleted_sink: None,
         }
@@ -1146,6 +1156,9 @@ impl InMemoryGraph {
     /// another lookup is building it, in which case this one should scan.
     /// Returns whether the index is active.
     pub(super) fn try_ensure_node_property_index(&self, key: &str) -> bool {
+        if !self.await_index(|work| work.is_hash(StoredIndexEntity::Node, key)) {
+            return false;
+        }
         if self.indexes_read().node_properties.is_active(key) {
             return true;
         }
@@ -1158,6 +1171,9 @@ impl InMemoryGraph {
 
     /// As [`Self::try_ensure_node_property_index`], for relationships.
     pub(super) fn try_ensure_relationship_property_index(&self, key: &str) -> bool {
+        if !self.await_index(|work| work.is_hash(StoredIndexEntity::Relationship, key)) {
+            return false;
+        }
         if self.indexes_read().relationship_properties.is_active(key) {
             return true;
         }
@@ -1179,7 +1195,7 @@ impl InMemoryGraph {
 
     /// [`Self::ensure_node_property_index`], reading only the blocks of
     /// nodes `within` says hold `key` when it is given.
-    fn ensure_node_property_index_within(&self, key: &str, within: Option<&KeyBlocks>) {
+    pub(super) fn ensure_node_property_index_within(&self, key: &str, within: Option<&KeyBlocks>) {
         if self.indexes_read().node_properties.is_active(key) {
             return;
         }
@@ -1389,7 +1405,11 @@ impl InMemoryGraph {
     }
 
     /// As [`Self::ensure_node_property_index_within`].
-    fn ensure_relationship_property_index_within(&self, key: &str, within: Option<&KeyBlocks>) {
+    pub(super) fn ensure_relationship_property_index_within(
+        &self,
+        key: &str,
+        within: Option<&KeyBlocks>,
+    ) {
         if self.indexes_read().relationship_properties.is_active(key) {
             return;
         }
@@ -1468,9 +1488,8 @@ impl InMemoryGraph {
     }
 
     /// [`Self::register_index_with_recording`]; with `deferred`, a new
-    /// index's data is left in it for [`Self::run_deferred`] instead of
-    /// populated now. Vector indexes populate now: a restore overlays
-    /// their saved graph on them right after.
+    /// index's data is left in it for [`Self::run_deferred`] and
+    /// [`Self::restore_vector_indexes`] instead of populated now.
     #[allow(clippy::result_large_err)]
     pub(super) fn register_index_deferring(
         &self,
@@ -1487,10 +1506,11 @@ impl InMemoryGraph {
 
         if let CreateIndexOutcome::Created(def) = &outcome {
             match deferred {
-                Some(deferred) if def.kind != StoredIndexKind::Vector => {
-                    deferred.populate.push(def.clone());
+                Some(deferred) if def.kind == StoredIndexKind::Vector => {
+                    deferred.vectors.push(def.clone());
                 }
-                _ => self.populate_index_data(def),
+                Some(deferred) => deferred.populate.push(def.clone()),
+                None => self.populate_index_data(def),
             }
         }
 
@@ -1518,6 +1538,7 @@ impl InMemoryGraph {
         request: IndexRequest,
         if_not_exists: bool,
     ) -> Result<(), String> {
+        self.await_indexes();
         if self.recorder.is_some() {
             return Err("cannot replay create_index while a mutation recorder is installed".into());
         }
@@ -1529,6 +1550,7 @@ impl InMemoryGraph {
     /// Replay a DropIndex event.
     #[doc(hidden)]
     pub fn replay_drop_index(&mut self, name: &str, if_exists: bool) -> Result<(), String> {
+        self.await_indexes();
         if self.recorder.is_some() {
             return Err("cannot replay drop_index while a mutation recorder is installed".into());
         }
@@ -1687,109 +1709,6 @@ impl InMemoryGraph {
         Ok(outcome)
     }
 
-    /// Do the data work [`Self::register_index_deferring`] and
-    /// [`Self::register_constraint_deferring`] left in `deferred`: every
-    /// index population and constraint scan at once, on every core when
-    /// the build allows. They only read the records, and each index files
-    /// its result under its own lock. Fails with the first constraint (in
-    /// registration order) the data violates.
-    pub(super) fn run_deferred(&self, deferred: DeferredData) -> Result<(), String> {
-        enum Work {
-            Populate(IndexDefinition),
-            /// A RANGE index's two parts, built apart: the hash index of a
-            /// key, and the sorted index of a label's key.
-            Hash(StoredIndexEntity, String),
-            Sorted(StoredIndexEntity, String, String),
-            Composite(StoredIndexEntity, String, Vec<String>),
-            Validate(super::ConstraintDefinition),
-        }
-        // Scans first: a constraint scan is as long as an index build, and
-        // the last task to start bounds the wall time.
-        let mut work: Vec<Work> = deferred.validate.into_iter().map(Work::Validate).collect();
-        let mut hashed = std::collections::BTreeSet::new();
-        for def in deferred.populate {
-            if def.kind != StoredIndexKind::Range {
-                work.push(Work::Populate(def));
-                continue;
-            }
-            for key in &def.properties {
-                // Indexes on one key under several labels share its hash index.
-                if hashed.insert((def.entity == StoredIndexEntity::Node, key.clone())) {
-                    work.push(Work::Hash(def.entity, key.clone()));
-                }
-                if let Some(label) = def.label.as_deref().filter(|_| is_sorted(&def)) {
-                    work.push(Work::Sorted(def.entity, label.to_owned(), key.clone()));
-                }
-            }
-            if let Some(label) = composite_label(&def) {
-                work.push(Work::Composite(
-                    def.entity,
-                    label.to_owned(),
-                    def.properties.clone(),
-                ));
-            }
-        }
-        // Each hash index reads one key of the records. With several to
-        // build over a large graph, one pass first notes where each key
-        // occurs, so a build reads the blocks holding its key instead of
-        // every record: together they cost about one scan, not one each.
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let blocks_for = |entity: StoredIndexEntity, live: usize| {
-            let keys: Vec<String> = work
-                .iter()
-                .filter_map(|work| match work {
-                    Work::Hash(of, key) if *of == entity => Some(key.clone()),
-                    _ => None,
-                })
-                .collect();
-            (keys.len() > 1 && live >= PARALLEL_INDEX_MIN).then(|| self.key_blocks(entity, &keys))
-        };
-        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-        let blocks_for = |_: StoredIndexEntity, _: usize| None::<KeyBlocks>;
-        let node_blocks = blocks_for(StoredIndexEntity::Node, self.live_node_count);
-        let rel_blocks = blocks_for(StoredIndexEntity::Relationship, self.live_rel_count);
-        let run = |work: Work| match work {
-            Work::Populate(def) => {
-                self.populate_index_data(&def);
-                Ok(())
-            }
-            Work::Hash(entity, key) => {
-                match entity {
-                    StoredIndexEntity::Node => {
-                        self.ensure_node_property_index_within(&key, node_blocks.as_ref())
-                    }
-                    StoredIndexEntity::Relationship => {
-                        self.ensure_relationship_property_index_within(&key, rel_blocks.as_ref())
-                    }
-                }
-                Ok(())
-            }
-            Work::Sorted(entity, label, key) => {
-                self.activate_sorted_scope(entity, &label, &key);
-                Ok(())
-            }
-            Work::Composite(entity, label, components) => {
-                self.activate_composite_scope(entity, &label, &components);
-                Ok(())
-            }
-            Work::Validate(def) => {
-                self.validate_existing_data_for_constraint(&def)
-                    .map_err(|violation| {
-                        let err = CreateConstraintError::DataViolation(violation.to_string());
-                        format!("constraint `{}`: {err}", def.name)
-                    })
-            }
-        };
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let results: Vec<Result<(), String>> = {
-            use rayon::prelude::*;
-            work.into_par_iter().with_max_len(1).map(run).collect()
-        };
-        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-        let results: Vec<Result<(), String>> = work.into_iter().map(run).collect();
-        results.into_iter().collect()
-    }
-
     /// Replay a CreateConstraint event against a recorder-detached graph.
     #[doc(hidden)]
     pub fn replay_create_constraint(
@@ -1797,6 +1716,7 @@ impl InMemoryGraph {
         request: ConstraintRequest,
         if_not_exists: bool,
     ) -> Result<(), String> {
+        self.await_indexes();
         if self.recorder.is_some() {
             return Err(
                 "cannot replay create_constraint while a mutation recorder is installed".into(),
@@ -1810,6 +1730,7 @@ impl InMemoryGraph {
     /// Replay a DropConstraint event.
     #[doc(hidden)]
     pub fn replay_drop_constraint(&mut self, name: &str, if_exists: bool) -> Result<(), String> {
+        self.await_indexes();
         if self.recorder.is_some() {
             return Err(
                 "cannot replay drop_constraint while a mutation recorder is installed".into(),
@@ -1962,7 +1883,7 @@ impl InMemoryGraph {
             .collect()
     }
 
-    fn populate_index_data(&self, def: &IndexDefinition) {
+    pub(super) fn populate_index_data(&self, def: &IndexDefinition) {
         // RANGE: piggy-back on the existing lazy property-index buckets.
         // TEXT: build a trigram inverted index over the existing entity
         //       data for the (label, property) tuple.
@@ -2013,32 +1934,7 @@ impl InMemoryGraph {
                 }
                 self.activate_fulltext_index(def.entity, &def.name, &labels, &def.properties);
             }
-            StoredIndexKind::Vector => {
-                let label = match def.label.as_deref() {
-                    Some(l) => l,
-                    None => return,
-                };
-                let property = match def.properties.first() {
-                    Some(p) => p.as_str(),
-                    None => return,
-                };
-                let similarity = VectorSimilarity::from_options(&def.options)
-                    .unwrap_or(VectorSimilarity::Cosine);
-                let provider = VectorIndexProvider::from_options(&def.options)
-                    .unwrap_or(VectorIndexProvider::Flat);
-                let hnsw = HnswParams::from_options(&def.options);
-                let lazy = matches!(
-                    def.options.get("vector.populate.async"),
-                    Some(super::index_catalog::IndexConfigValue::Bool(true))
-                );
-                self.activate_vector_index(
-                    def.entity, &def.name, label, property, similarity, provider, hnsw, lazy,
-                );
-                if lazy {
-                    self.index_catalog_write()
-                        .set_state(&def.name, StoredIndexState::Populating);
-                }
-            }
+            StoredIndexKind::Vector => self.activate_vector_index(def, None),
             // LOOKUP rides on the label/type indexes maintained eagerly.
             StoredIndexKind::Lookup => {}
         }
@@ -2219,79 +2115,18 @@ impl InMemoryGraph {
         self.indexes.sorted.write(entity)
     }
 
+    /// Add `label`'s sorted scope on `property`, filled from the records
+    /// when it is new. The entries are gathered, sorted and filed in key
+    /// order without the index lock, which is held only to install them: a
+    /// restore builds every sorted index at once. A large label's entries
+    /// are gathered and sorted on every core.
     pub(super) fn activate_sorted_scope(
         &self,
         entity: StoredIndexEntity,
         label: &str,
         property: &str,
     ) {
-        let members = match entity {
-            StoredIndexEntity::Node => self.nodes_by_label.get(label),
-            StoredIndexEntity::Relationship => self.relationships_by_type.get(label),
-        }
-        .map_or(0, |ids| ids.len());
-        if cfg!(all(feature = "parallel", not(target_arch = "wasm32")))
-            && members >= PARALLEL_INDEX_MIN
-        {
-            return self.activate_sorted_scope_parallel(entity, label, property);
-        }
-        if !self.sorted_indexes_write(entity).add_scope(label, property) {
-            return;
-        }
-
-        // Inserted while scanning: collecting every value first held a
-        // second copy of the whole column until the index was built.
-        let mut registry = self.sorted_indexes_write(entity);
-        match entity {
-            StoredIndexEntity::Node => {
-                for (id, node) in self.iter_nodes_labelled(label) {
-                    match node.properties().get(property) {
-                        // A list is indexed by its elements too.
-                        Some(crate::ValueRef::Other(value)) => {
-                            registry.insert(label, property, id, &value.get())
-                        }
-                        Some(crate::ValueRef::String(s)) => {
-                            registry.insert_str(label, property, id, s)
-                        }
-                        Some(value) => match PropertyIndexKey::from_value_ref(value) {
-                            Some(key) => registry.insert_key(label, property, id, key),
-                            None => registry.insert_unkeyed(label, property, id),
-                        },
-                        None => {}
-                    }
-                }
-            }
-            StoredIndexEntity::Relationship => {
-                for (id, rel) in self.iter_rels_typed(label) {
-                    match rel.properties().get(property) {
-                        // A list is indexed by its elements too.
-                        Some(crate::ValueRef::Other(value)) => {
-                            registry.insert(label, property, id, &value.get())
-                        }
-                        Some(crate::ValueRef::String(s)) => {
-                            registry.insert_str(label, property, id, s)
-                        }
-                        Some(value) => match PropertyIndexKey::from_value_ref(value) {
-                            Some(key) => registry.insert_key(label, property, id, key),
-                            None => registry.insert_unkeyed(label, property, id),
-                        },
-                        None => {}
-                    }
-                }
-            }
-        }
-    }
-
-    /// [`Self::activate_sorted_scope`] for a large label: the entries are
-    /// gathered over id ranges and sorted on every core, then filed in key
-    /// order without the index lock, which is held only to install them.
-    fn activate_sorted_scope_parallel(
-        &self,
-        entity: StoredIndexEntity,
-        label: &str,
-        property: &str,
-    ) {
-        use super::sorted_property_index::{build_scope, element_keys};
+        use super::sorted_property_index::{build_scope, element_keys, StrEntry};
         use crate::scratch::ScratchVec;
         if self.sorted_indexes_read(entity).has_scope(label, property) {
             self.sorted_indexes_write(entity).add_scope(label, property);
@@ -2313,19 +2148,18 @@ impl InMemoryGraph {
             return;
         };
         const RANGE: u64 = 1 << 16;
+        let large = ids.len() >= PARALLEL_INDEX_MIN;
         // Sized up front and dropped once the scope is built: on macOS
         // these pages are unmapped then, where malloc kept freed blocks
         // of this size resident after the open (G-64).
-        let gather = |start: u64| {
-            let in_range = ids
-                .iter_from(start)
-                .take_while(|&id| id < start + RANGE)
-                .count();
+        let gather = |range: std::ops::Range<u64>| {
+            let members = || ids.iter_from(range.start).take_while(|&id| id < range.end);
+            let in_range = if large { members().count() } else { ids.len() };
             let mut values = Vec::new();
             let mut strings = ScratchVec::with_capacity(in_range);
             let mut elements = Vec::new();
             let mut unkeyed = Vec::new();
-            for id in ids.iter_from(start).take_while(|&id| id < start + RANGE) {
+            for id in members() {
                 let value = match entity {
                     StoredIndexEntity::Node => self.nodes.get(id as usize).and_then(|bytes| {
                         StoredNode::new(id, bytes, &self.dicts)
@@ -2350,7 +2184,7 @@ impl InMemoryGraph {
                         }
                         elements.extend(element_keys(&value).into_iter().map(|key| (key, id)));
                     }
-                    Some(crate::ValueRef::String(s)) => strings.push((s, id)),
+                    Some(crate::ValueRef::String(s)) => strings.push(StrEntry::new(s, id)),
                     Some(value) => match PropertyIndexKey::from_value_ref(value) {
                         Some(key) => values.push((key, id)),
                         None => unkeyed.push(id),
@@ -2360,16 +2194,23 @@ impl InMemoryGraph {
             }
             (values, strings, elements, unkeyed)
         };
-        let starts: Vec<u64> = (0..(slots as u64).div_ceil(RANGE))
-            .map(|i| i * RANGE)
+        if !large {
+            let (values, strings, elements, unkeyed) = gather(0..slots as u64);
+            let built = build_scope(values, strings, elements, unkeyed.into_iter().collect());
+            self.sorted_indexes_write(entity)
+                .add_built_scope(label, property, built);
+            return;
+        }
+        let ranges: Vec<std::ops::Range<u64>> = (0..(slots as u64).div_ceil(RANGE))
+            .map(|i| i * RANGE..(i + 1) * RANGE)
             .collect();
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let gathered: Vec<_> = {
             use rayon::prelude::*;
-            starts.into_par_iter().map(gather).collect()
+            ranges.into_par_iter().map(gather).collect()
         };
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-        let gathered: Vec<_> = starts.into_iter().map(gather).collect();
+        let gathered: Vec<_> = ranges.into_iter().map(gather).collect();
         let mut values = Vec::with_capacity(gathered.iter().map(|(v, ..)| v.len()).sum());
         let mut strings =
             ScratchVec::with_capacity(gathered.iter().map(|(_, s, ..)| s.len()).sum());
@@ -2475,70 +2316,102 @@ impl InMemoryGraph {
         self.indexes.vector.write(entity)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn activate_vector_index(
+    /// Fill the vector indexes a restore registered: each from its saved
+    /// graph when there is one that fits the records, else from the
+    /// records alone. One at a time: an HNSW build runs on every core.
+    pub(super) fn restore_vector_indexes(
+        &self,
+        defs: Vec<IndexDefinition>,
+        mut saved: Vec<VectorIndexSnapshot>,
+    ) {
+        for def in defs {
+            let at = saved
+                .iter()
+                .position(|s| s.entity == def.entity && s.name == def.name);
+            self.activate_vector_index(&def, at.map(|at| saved.swap_remove(at)));
+        }
+    }
+
+    fn activate_vector_index(&self, def: &IndexDefinition, saved: Option<VectorIndexSnapshot>) {
+        let (Some(label), Some(property)) = (def.label.as_deref(), def.properties.first()) else {
+            return;
+        };
+        let options = &def.options;
+        self.vector_indexes_write(def.entity).register(
+            def.name.clone(),
+            label.to_string(),
+            property.to_string(),
+            VectorSimilarity::from_options(options).unwrap_or(VectorSimilarity::Cosine),
+            VectorIndexProvider::from_options(options).unwrap_or(VectorIndexProvider::Flat),
+            HnswParams::from_options(options),
+        );
+
+        // A saved graph that covers the records is the whole index, for a
+        // lazily populated one too. One saved before its first query does
+        // not cover them.
+        if let Some(saved) = saved {
+            let vectors = self.indexed_vectors(def.entity, label, property);
+            if self
+                .vector_indexes_write(def.entity)
+                .restore_snapshot(saved, vectors)
+            {
+                return;
+            }
+        }
+
+        if matches!(
+            options.get("vector.populate.async"),
+            Some(IndexConfigValue::Bool(true))
+        ) {
+            // Skip the initial backfill: the first query routed to this
+            // index triggers `lazy_populate_vector_index`. Mutations
+            // before it still feed the registry via the maintenance hook,
+            // so the lazy phase only handles vectors that existed already.
+            self.index_catalog_write()
+                .set_state(&def.name, StoredIndexState::Populating);
+            return;
+        }
+        self.backfill_vector_index(def.entity, &def.name, label, property);
+    }
+
+    /// The vectors in a vector index's scope, read from the records in id
+    /// order.
+    fn indexed_vectors<'a>(
+        &'a self,
+        entity: StoredIndexEntity,
+        label: &'a str,
+        property: &'a str,
+    ) -> Box<dyn Iterator<Item = (u64, crate::LoraVector)> + 'a> {
+        fn vector(value: Option<crate::ValueRef<'_>>) -> Option<crate::LoraVector> {
+            match value?.to_owned() {
+                PropertyValue::Vector(v) => Some(v),
+                _ => None,
+            }
+        }
+        match entity {
+            StoredIndexEntity::Node => Box::new(
+                self.iter_nodes_labelled(label)
+                    .filter_map(move |(id, n)| Some((id, vector(n.properties().get(property))?))),
+            ),
+            StoredIndexEntity::Relationship => Box::new(
+                self.iter_rels_typed(label)
+                    .filter_map(move |(id, r)| Some((id, vector(r.properties().get(property))?))),
+            ),
+        }
+    }
+
+    /// Insert every vector in the scope of the index `name` into it.
+    /// Shared by sync CREATE and lazy-populate flows.
+    fn backfill_vector_index(
         &self,
         entity: StoredIndexEntity,
         name: &str,
         label: &str,
         property: &str,
-        similarity: VectorSimilarity,
-        provider: VectorIndexProvider,
-        hnsw: HnswParams,
-        lazy: bool,
     ) {
-        {
-            let mut registry = self.vector_indexes_write(entity);
-            registry.register(
-                name.to_string(),
-                label.to_string(),
-                property.to_string(),
-                similarity,
-                provider,
-                hnsw,
-            );
-        }
-
-        if lazy {
-            // Skip the initial backfill — the catalog state is flipped
-            // to Populating by the caller and the first query routed
-            // to this index triggers `lazy_populate_vector_index`.
-            // Mutations between CREATE and first query still feed the
-            // registry via the maintenance hook, so the lazy phase
-            // only handles vectors that existed before CREATE.
-            return;
-        }
-
-        self.backfill_vector_index(entity, label, property);
-    }
-
-    /// Walk the property store for vectors matching this index's
-    /// `(label, property)` scope and replay them into the registry.
-    /// Shared by sync CREATE and lazy-populate flows.
-    fn backfill_vector_index(&self, entity: StoredIndexEntity, label: &str, property: &str) {
-        let backfill: Vec<(u64, crate::LoraVector)> = match entity {
-            StoredIndexEntity::Node => self
-                .iter_nodes_labelled(label)
-                .filter_map(|(id, node)| {
-                    match node.properties().get(property).map(|v| v.to_owned()) {
-                        Some(PropertyValue::Vector(v)) => Some((id, v)),
-                        _ => None,
-                    }
-                })
-                .collect(),
-            StoredIndexEntity::Relationship => self
-                .iter_rels_typed(label)
-                .filter_map(|(id, rel)| {
-                    match rel.properties().get(property).map(|v| v.to_owned()) {
-                        Some(PropertyValue::Vector(v)) => Some((id, v)),
-                        _ => None,
-                    }
-                })
-                .collect(),
-        };
-
+        let backfill = self.indexed_vectors(entity, label, property).collect();
         self.vector_indexes_write(entity)
-            .insert_many_for(label, property, backfill);
+            .insert_many_into(name, backfill);
     }
 
     /// Lazy-populate a `Populating` vector index: backfill from the
@@ -2562,7 +2435,7 @@ impl InMemoryGraph {
             Some(p) => p.as_str(),
             None => return,
         };
-        self.backfill_vector_index(def.entity, label, property);
+        self.backfill_vector_index(def.entity, name, label, property);
         self.index_catalog_write()
             .set_state(name, StoredIndexState::Online);
     }
@@ -3625,7 +3498,7 @@ pub(super) const SORTED_OPTION: &str = "sorted";
 /// Whether a RANGE index keeps a sorted copy of its values.
 /// The label of a sorted RANGE index on several properties, which also
 /// keeps a composite scope (see [`super::sorted_property_index::Composite`]).
-fn composite_label(def: &IndexDefinition) -> Option<&str> {
+pub(super) fn composite_label(def: &IndexDefinition) -> Option<&str> {
     (def.kind == StoredIndexKind::Range && def.properties.len() > 1 && is_sorted(def))
         .then_some(def.label.as_deref())
         .flatten()
@@ -3640,7 +3513,7 @@ pub(super) fn is_sorted(def: &IndexDefinition) -> bool {
 
 /// Entities from which a property index is built on every core: below
 /// it, splitting the work costs more than it saves.
-const PARALLEL_INDEX_MIN: usize = 1 << 17;
+pub(super) const PARALLEL_INDEX_MIN: usize = 1 << 17;
 
 /// Where some property keys occur among the record slots of nodes or of
 /// relationships, to the block of [`Self::BLOCK`] slots: what
@@ -3696,6 +3569,8 @@ impl KeyBlocks {
 /// once in [`InMemoryGraph::run_deferred`].
 #[derive(Default)]
 pub(super) struct DeferredData {
+    /// Vector indexes to restore from a saved graph or build.
+    pub(super) vectors: Vec<IndexDefinition>,
     /// Indexes to populate from the records.
     pub(super) populate: Vec<IndexDefinition>,
     /// Constraints to check the records against.

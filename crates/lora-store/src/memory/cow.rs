@@ -160,12 +160,10 @@ pub(super) fn route<Q: Hash + ?Sized>(key: &Q) -> u64 {
 }
 
 /// Root children of a [`CowMap`]: the parts [`CowMap::from_slots`] takes.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 pub(super) const TOP_SLOTS: usize = FAN;
 
 /// The root child slot `route` takes, for [`CowMap::from_slots`].
 #[inline]
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 pub(super) fn top_slot(route: u64) -> usize {
     slot(route, 0)
 }
@@ -235,7 +233,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Node<K, V> {
     }
 
     /// Entries in the subtree.
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     fn count(&self) -> usize {
         match self {
             Node::Empty => 0,
@@ -516,11 +513,45 @@ impl<K: Eq + Hash + Clone, V: Clone, const LEAF: usize> CowMap<K, V, LEAF> {
         Node::Branch(Arc::new(Branch { kids }))
     }
 
+    /// A map of `entries`, each with its key's [`route`], in route order,
+    /// the keys distinct: every leaf table is allocated once at its size,
+    /// and filled whole.
+    pub(super) fn from_routed(entries: Vec<(u64, K, V)>) -> Self {
+        debug_assert!(entries.is_sorted_by_key(|(route, ..)| *route));
+        let len = entries.len();
+        let routes: Vec<u64> = entries.iter().map(|(route, ..)| *route).collect();
+        let mut rest = entries.into_iter();
+        let root = Self::filled(&routes, &mut rest, 0);
+        Self { root, len }
+    }
+
+    /// The subtree at `depth` of the next `routes.len()` of `entries`.
+    fn filled(
+        routes: &[u64],
+        entries: &mut std::vec::IntoIter<(u64, K, V)>,
+        depth: usize,
+    ) -> Node<K, V> {
+        if routes.is_empty() {
+            return Node::Empty;
+        }
+        if depth > MAX_DEPTH || routes.len() <= LEAF {
+            let mut map = LeafMap::with_capacity_and_hasher(routes.len(), Default::default());
+            map.extend(entries.take(routes.len()).map(|(_, k, v)| (k, v)));
+            return Node::Leaf(Arc::new(map));
+        }
+        let mut rest = routes;
+        let kids = std::array::from_fn(|s| {
+            let (mine, after) = rest.split_at(rest.partition_point(|r| slot(*r, depth) == s));
+            rest = after;
+            Self::filled(mine, entries, depth + 1)
+        });
+        Node::Branch(Arc::new(Branch { kids }))
+    }
+
     /// A map of the entries of `parts`, built apart (on several threads)
     /// from keys split by [`top_slot`] of their route: each part is grafted
     /// as the root's child for its slot, so nothing is rehashed. A part's
     /// keys of another slot are inserted one by one.
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) fn from_slots(parts: Vec<(usize, Self)>) -> Self {
         let mut kids: [Node<K, V>; FAN] = std::array::from_fn(|_| Node::Empty);
         let mut len = 0;
@@ -730,17 +761,6 @@ impl<K: Ord, V> SortedPart<K, V> {
         Q: Ord + ?Sized,
     {
         self.position(key).ok().map(|i| &self.entries[i].1)
-    }
-
-    fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.position(key).ok().map(|i| {
-            let (k, v) = &self.entries[i];
-            (k, v)
-        })
     }
 
     fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -953,20 +973,6 @@ impl<K: Ord + Clone, V: Clone, const PART: usize> CowOrdMap<K, V, PART> {
         }
         let (g, p) = self.locate(key);
         self.groups[g].1[p].1.get(key)
-    }
-
-    /// The stored key and its value, so a caller can share the stored key
-    /// (an `Arc`, say) instead of keeping a copy of its own.
-    pub(super) fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        if self.groups.is_empty() {
-            return None;
-        }
-        let (g, p) = self.locate(key);
-        self.groups[g].1[p].1.get_key_value(key)
     }
 
     pub(super) fn contains_key<Q>(&self, key: &Q) -> bool

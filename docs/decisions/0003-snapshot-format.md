@@ -58,8 +58,9 @@ durable LSN, then recovery replays only committed records above that fence.
 - Corruption is caught by magic/version/length/checksum validation before decode.
 - Changing the envelope or body layout requires an explicit compatibility plan in
   `crates/lora-snapshot/src/format.rs` and docs updates.
-- Indexes are rebuilt from payload data on load; in-memory index layout changes
-  are not automatically file-format changes unless the payload changes.
+- Indexes are rebuilt from payload data on load, except the links of an HNSW
+  index, which are saved and checked against the records; in-memory index layout
+  changes are not automatically file-format changes unless the payload changes.
 
 ## See also
 

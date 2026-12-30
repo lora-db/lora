@@ -10,11 +10,11 @@
 //! HNSW's per-insert layer assignment is randomized. We feed a
 //! per-index LCG from the index name so two backends with the same
 //! name produce the same graph topology for the same insert sequence.
-//! This matters for snapshot replay: the backend is not persisted
-//! today (Phase 4); it is rebuilt from scratch via the property-store
-//! backfill in `activate_vector_index`. With a name-derived seed,
-//! that rebuild yields the same internal structure as the original
-//! session, which keeps query results stable across restarts.
+//! Snapshots carry the graph's links ([`HnswSnapshot`]), and a restore
+//! installs them over the vectors in the records
+//! ([`HnswBackend::restored`]). When it cannot (no saved graph, or
+//! one that does not fit the records), the index is rebuilt from the
+//! records, and the name-derived seed keeps that rebuild repeatable.
 //!
 //! ## Scoring inversion
 //!
@@ -39,11 +39,9 @@ use super::id_map::CowIdMap;
 use super::index_catalog::IndexConfigValue;
 use super::vector_index::VectorSimilarity;
 
-/// Persistable snapshot of a single HNSW backend. Captured at
+/// Persistable snapshot of a single HNSW backend: its links. Captured at
 /// snapshot time and restored on load to skip the O(n log n) rebuild
-/// cost. Serde-derived so future format changes can use
-/// `#[serde(default)]` for backwards compatibility within a major
-/// snapshot format version.
+/// cost.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HnswSnapshot {
     pub similarity: VectorSimilarity,
@@ -58,7 +56,10 @@ pub struct HnswSnapshot {
 pub struct HnswNodeSnapshot {
     pub id: u64,
     pub level: usize,
-    pub vector: LoraVector,
+    /// The vector as the index stores it. A restore ignores it and reads
+    /// the record's; releases up to 0.36 require it in the JSON trailer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<LoraVector>,
     pub neighbors: Vec<Vec<u64>>,
 }
 
@@ -912,20 +913,20 @@ impl HnswBackend {
     /// Capture the entire graph state as a serializable snapshot.
     /// `similarity` is folded in so the snapshot is self-contained:
     /// restore doesn't need a separate trip to the catalog to learn
-    /// the metric.
-    pub(super) fn to_snapshot(&self, similarity: VectorSimilarity) -> HnswSnapshot {
+    /// the metric. `vectors` includes each node's vector.
+    pub(super) fn to_snapshot(&self, vectors: bool) -> HnswSnapshot {
         let nodes = self
             .nodes
             .iter()
             .map(|(&id, n)| HnswNodeSnapshot {
                 id,
                 level: n.level,
-                vector: n.vector.to_vector(),
+                vector: vectors.then(|| n.vector.to_vector()),
                 neighbors: n.neighbors.iter().map(|l| l.to_vec()).collect(),
             })
             .collect();
         HnswSnapshot {
-            similarity,
+            similarity: self.similarity,
             params: self.params,
             entry_point: self.entry_point,
             max_level: self.max_level,
@@ -934,38 +935,108 @@ impl HnswBackend {
         }
     }
 
-    /// Rebuild a backend from a previously-captured snapshot. Skips
-    /// the expensive insert path entirely: nodes go straight into
-    /// the slab with their neighbor lists already wired.
-    pub(super) fn from_snapshot(snap: HnswSnapshot) -> Self {
-        let m = snap.params.m.max(2);
+    /// This (empty) backend with the links of `snap` over `vectors`, the
+    /// indexed vectors in id order. `None` when `snap` is not a graph over
+    /// exactly those vectors with this index's options: the caller builds
+    /// the index instead.
+    ///
+    /// `snap` may come from an uploaded snapshot, so everything a search
+    /// relies on is checked: each node has one list per layer, every link
+    /// leads to a node on that layer, and the entry point is on the top one.
+    pub(super) fn restored(
+        &self,
+        snap: HnswSnapshot,
+        vectors: impl IntoIterator<Item = (u64, LoraVector)>,
+    ) -> Option<Self> {
+        let params = HnswParams {
+            m: snap.params.m.max(2),
+            ..snap.params
+        };
+        if params != self.params || snap.similarity != self.similarity {
+            return None;
+        }
+        if !links_are_sound(&snap) {
+            return None;
+        }
         let mut nodes = CowIdMap::default();
-        for n in snap.nodes {
+        let mut saved = snap.nodes.into_iter();
+        for (id, vector) in vectors {
+            let Some(coords) = self.stored(&vector) else {
+                continue;
+            };
+            let node = saved.next().filter(|node| node.id == id)?;
             nodes.insert(
-                n.id,
+                id,
                 HnswNode::new(
-                    Coords::of(&n.vector),
-                    n.level,
-                    n.neighbors.into_iter().map(Vec::into_boxed_slice).collect(),
+                    coords,
+                    node.level,
+                    node.neighbors
+                        .into_iter()
+                        .map(Vec::into_boxed_slice)
+                        .collect(),
                 ),
             );
         }
-        Self {
-            params: HnswParams { m, ..snap.params },
-            similarity: snap.similarity,
+        if saved.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            params,
+            similarity: self.similarity,
             nodes,
             entry_point: snap.entry_point,
             max_level: snap.max_level,
-            ml: 1.0 / (m as f64).ln(),
+            ml: self.ml,
             rng_state: snap.rng_state,
-        }
+        })
     }
 }
 
+/// Whether a saved graph's nodes ascend by id and its links hold what
+/// [`HnswBackend::restored`] says they must.
+fn links_are_sound(snap: &HnswSnapshot) -> bool {
+    let nodes = &snap.nodes;
+    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+        return snap.entry_point.is_none() && snap.max_level == 0;
+    };
+    let ascending = nodes.windows(2).all(|pair| pair[0].id < pair[1].id);
+    let layered = nodes
+        .iter()
+        .all(|n| n.level <= snap.max_level && n.neighbors.len().checked_sub(1) == Some(n.level));
+    if !ascending || !layered {
+        return false;
+    }
+    // Levels by id: a table when the ids are dense enough for one, which
+    // `nodes` itself bounds, else a search.
+    let (base, span) = (first.id, last.id - first.id);
+    let mut table: Vec<Option<usize>> = Vec::new();
+    if span / 8 < nodes.len() as u64 {
+        table.resize(span as usize + 1, None);
+        for node in nodes {
+            table[(node.id - base) as usize] = Some(node.level);
+        }
+    }
+    let level_of = |id: u64| -> Option<usize> {
+        if table.is_empty() {
+            let at = nodes.binary_search_by_key(&id, |n| n.id).ok()?;
+            return Some(nodes[at].level);
+        }
+        let offset = usize::try_from(id.checked_sub(base)?).ok()?;
+        table.get(offset).copied().flatten()
+    };
+    snap.entry_point.and_then(level_of) == Some(snap.max_level)
+        && nodes.iter().all(|node| {
+            node.neighbors.iter().enumerate().all(|(layer, links)| {
+                links
+                    .iter()
+                    .all(|&id| level_of(id).is_some_and(|level| level >= layer))
+            })
+        })
+}
+
 /// Seed an HnswBackend from a stable string (typically the index
-/// name). Same name → same seed → same internal graph topology, so
-/// snapshot reload + backfill yields the same internal structure as
-/// the original session.
+/// name). Same name, same seed, same internal graph topology for the same
+/// inserts.
 pub(super) fn seed_from_name(name: &str) -> u64 {
     // FxHash-style mixer, stable across runs and platforms.
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
@@ -1170,11 +1241,7 @@ mod tests {
             let recall = recall_at(&backend, &vectors, q, 20);
             assert!(recall >= 0.9, "recall@20 {recall}");
         }
-        let similarity = VectorSimilarity::Cosine;
-        assert_eq!(
-            backend.to_snapshot(similarity),
-            build().to_snapshot(similarity)
-        );
+        assert_eq!(backend.to_snapshot(true), build().to_snapshot(true));
     }
 
     #[test]

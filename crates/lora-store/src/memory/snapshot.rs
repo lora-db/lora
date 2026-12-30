@@ -35,10 +35,10 @@ impl InMemoryGraph {
     pub fn snapshot_payload(&self) -> SnapshotPayload {
         let mut vector_indexes = self
             .vector_indexes_read(StoredIndexEntity::Node)
-            .to_snapshots(StoredIndexEntity::Node);
+            .to_snapshots(StoredIndexEntity::Node, true);
         vector_indexes.extend(
             self.vector_indexes_read(StoredIndexEntity::Relationship)
-                .to_snapshots(StoredIndexEntity::Relationship),
+                .to_snapshots(StoredIndexEntity::Relationship, true),
         );
         SnapshotPayload {
             next_node_id: self.next_node_id,
@@ -108,14 +108,15 @@ impl InMemoryGraph {
         self.iter_rel_refs()
     }
 
-    /// Everything a snapshot holds besides the records.
+    /// Everything a snapshot holds besides the records. Vector indexes come
+    /// without their vectors, which are in the records.
     pub fn snapshot_catalogs(&self) -> SnapshotCatalogs {
         let mut vector_indexes = self
             .vector_indexes_read(StoredIndexEntity::Node)
-            .to_snapshots(StoredIndexEntity::Node);
+            .to_snapshots(StoredIndexEntity::Node, false);
         vector_indexes.extend(
             self.vector_indexes_read(StoredIndexEntity::Relationship)
-                .to_snapshots(StoredIndexEntity::Relationship),
+                .to_snapshots(StoredIndexEntity::Relationship, false),
         );
         SnapshotCatalogs {
             next_node_id: self.next_node_id,
@@ -231,12 +232,42 @@ impl SnapshotGraphBuilder {
         Ok(())
     }
 
+    /// The graph with its catalogs, and the data of every index.
     pub fn finish(
         self,
         indexes: Vec<IndexDefinition>,
         constraints: Vec<ConstraintDefinition>,
         vector_indexes: Vec<VectorIndexSnapshot>,
     ) -> Result<InMemoryGraph, SnapshotError> {
+        let (rebuilt, deferred) = self.register(indexes, constraints, vector_indexes)?;
+        rebuilt
+            .run_deferred(deferred)
+            .map_err(SnapshotError::Decode)?;
+        Ok(rebuilt)
+    }
+
+    /// [`Self::finish`], which may leave a large graph's indexes, other
+    /// than its vector indexes, and the check of its constraints to
+    /// [`InMemoryGraph::index_build`].
+    pub fn finish_deferring(
+        self,
+        indexes: Vec<IndexDefinition>,
+        constraints: Vec<ConstraintDefinition>,
+        vector_indexes: Vec<VectorIndexSnapshot>,
+    ) -> Result<InMemoryGraph, SnapshotError> {
+        let (mut rebuilt, deferred) = self.register(indexes, constraints, vector_indexes)?;
+        rebuilt
+            .run_or_keep_deferred(deferred)
+            .map_err(SnapshotError::Decode)?;
+        Ok(rebuilt)
+    }
+
+    fn register(
+        self,
+        indexes: Vec<IndexDefinition>,
+        constraints: Vec<ConstraintDefinition>,
+        vector_indexes: Vec<VectorIndexSnapshot>,
+    ) -> Result<(InMemoryGraph, DeferredData), SnapshotError> {
         let Self {
             graph: mut rebuilt,
             node_distinct,
@@ -295,24 +326,9 @@ impl SnapshotGraphBuilder {
                 .map_err(|e| SnapshotError::Decode(format!("index `{}`: {e}", def.name)))?;
         }
 
-        // Overlay persisted HNSW snapshots over the freshly-registered
-        // (and freshly-backfilled) vector indexes. This is the
-        // post-step that gives Phase 5 its raison d'être: instead of
-        // paying O(n log n) to re-insert every vector through the
-        // HNSW algorithm, we install the graph topology byte-for-byte.
-        // Snapshots from versions before this trailer round-trip with
-        // `vector_indexes = []` so the fallback path (the backfill
-        // that already ran inside `register_index`) handles them
-        // correctly.
-        for snap in vector_indexes {
-            let entity = snap.entity;
-            let mut registry = rebuilt.vector_indexes_write(entity);
-            if !registry.restore_snapshot(snap) {
-                // Catalog/snapshot mismatch — registry already
-                // contains the populate-built backend, which is the
-                // safe fallback. No further action.
-            }
-        }
+        // A saved HNSW graph is installed instead of re-inserting every
+        // vector, which takes O(n log n) distance computations.
+        rebuilt.restore_vector_indexes(std::mem::take(&mut deferred.vectors), vector_indexes);
 
         // Re-register constraints. Uniqueness / key constraints recreate
         // their own backing indexes as part of registration.
@@ -333,10 +349,7 @@ impl SnapshotGraphBuilder {
                 .map_err(|e| SnapshotError::Decode(format!("constraint `{}`: {e}", def.name)))?;
         }
 
-        rebuilt
-            .run_deferred(deferred)
-            .map_err(SnapshotError::Decode)?;
-        Ok(rebuilt)
+        Ok((rebuilt, deferred))
     }
 }
 

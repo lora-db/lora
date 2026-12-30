@@ -26,6 +26,11 @@
 //! loads on every core, so the fraction keeps it to a quarter of the
 //! snapshot rather than a whole one.
 //!
+//! A database that is closed checkpoints too
+//! ([`AutoCheckpoint::checkpoint_on_close`]) when it leaves more than a
+//! little log for the next open to replay. Closing it without waits less,
+//! but every restart then pays for the replay.
+//!
 //! A WAL with nowhere to put a snapshot (`Database::open_with_wal`,
 //! `Database::recover`) cannot be checkpointed automatically; it logs one
 //! warning when it crosses the threshold.
@@ -46,6 +51,12 @@ use crate::wal::archive::WalArchive;
 /// The WAL may grow by `1 / SNAPSHOT_FRACTION` of the snapshot before an
 /// automatic checkpoint (or, past the open-time minimum, an open) rewrites it.
 pub(crate) const SNAPSHOT_FRACTION: u64 = 4;
+
+/// A close leaves up to this much log, or `1 / CLOSE_SNAPSHOT_FRACTION` of
+/// the snapshot when that is more, for the next open to replay: a twentieth
+/// of a second, or less time than the checkpoint would take.
+const CLOSE_MIN_WAL_BYTES: u64 = 4 * 1024 * 1024;
+const CLOSE_SNAPSHOT_FRACTION: u64 = 16;
 
 /// Where an automatic checkpoint writes its snapshot.
 pub(crate) enum CheckpointTarget {
@@ -177,8 +188,37 @@ impl AutoCheckpoint {
         }
     }
 
-    fn run(&self) {
-        let result = match &self.target {
+    /// Checkpoint a database that is being dropped, when the next open
+    /// would otherwise replay more than a little log. Called after
+    /// [`Self::shutdown`], with no writer left. A failure is logged: the
+    /// WAL holds every commit, and the next open replays it.
+    pub(crate) fn checkpoint_on_close(&self) {
+        let least = CLOSE_MIN_WAL_BYTES.max(self.snapshot_bytes() / CLOSE_SNAPSHOT_FRACTION);
+        if matches!(self.target, CheckpointTarget::None)
+            || self.wal.wal().uncovered_bytes() < least
+            // The live graph may be ahead of the log: leave the log as the
+            // truth.
+            || self.wal.is_poisoned()
+        {
+            return;
+        }
+        match self.checkpoint() {
+            Ok(()) => {
+                if let CheckpointTarget::Named(archive) = &self.target {
+                    archive.written_at_close();
+                }
+            }
+            Err(err) => tracing::warn!(
+                dir = %self.wal.wal().dir().display(),
+                error = %err,
+                "checkpoint on close failed; the WAL keeps every commit and the next open \
+                 replays it"
+            ),
+        }
+    }
+
+    fn checkpoint(&self) -> Result<(), LoraError> {
+        match &self.target {
             CheckpointTarget::None => Ok(()),
             CheckpointTarget::Managed(snapshots) => snapshots
                 .checkpoint_behind_writers(&self.writer, &self.store, &self.wal)
@@ -187,7 +227,11 @@ impl AutoCheckpoint {
             CheckpointTarget::Named(archive) => {
                 checkpoint_named(archive, &self.writer, &self.wal, &self.store).map(|_| ())
             }
-        };
+        }
+    }
+
+    fn run(&self) {
+        let result = self.checkpoint();
         // The snapshot just written (or kept) sets the next trigger.
         self.refresh_threshold();
         if let Err(err) = result {

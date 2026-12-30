@@ -305,6 +305,31 @@ but does not own it), so nothing is checkpointed: when the WAL has grown by
 managed snapshots. `lora-server` does not install a `tracing` subscriber, so
 the warning is not printed there.
 
+## Checkpoint on close
+
+Dropping a named or managed-snapshot database checkpoints it when the next
+open would otherwise replay more than a little log: at least 4 MiB, and more
+than a sixteenth of the snapshot. So a clean restart loads the snapshot and
+replays next to nothing.
+
+- What counts is `Wal::uncovered_bytes`: the log this process wrote and the
+  log its own open replayed, since the last checkpoint that finished.
+- `checkpoint_wal_bytes = 0` turns this off along with the automatic
+  checkpoint. A plain WAL has nowhere to put a snapshot and is left as it is.
+- The close of a named database writes its container in any case. After this
+  checkpoint it is not written a second time.
+- A failure is logged with `tracing::warn!`. The WAL still holds every commit,
+  and the next open replays it.
+- It is skipped when the WAL is poisoned, or when the database is dropped
+  because of a panic. A process that is killed does not checkpoint either.
+- As after `sync()`, a change feed cannot resume from before the checkpoint: it
+  gets `LORA_CHANGES_TRUNCATED`.
+
+Example: a named database with a 60 MB snapshot writes 20 MB of log and is
+closed. 20 MB is over 4 MiB and over 60 / 16 = 3.75 MB, so the close
+checkpoints. Had it written 1 MB, the close would leave that log, and the next
+open would replay it in about a hundredth of a second.
+
 ## Online snapshots of a named database
 
 `Database::snapshot_to_dir(target)` (`src/snapshot/directory.rs`) copies

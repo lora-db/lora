@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use lora_store::{GraphStorage, GraphStorageMut, InMemoryGraph, MutationRecorder};
 use lora_wal::{newest_checkpoint_marker, Lsn, WalConfig, WalMirror, WalRecorder};
 
+use crate::database::index_builder::IndexBuilder;
 use crate::database::Database;
 use crate::error::{LoraError, LoraErrorCode};
 use crate::live_store::LiveStore;
@@ -143,25 +144,38 @@ impl Database<InMemoryGraph> {
     /// before it returns, so a long write history is replayed once. So it
     /// does when the snapshot is in the columnar format older releases
     /// wrote, which reads on one thread: the next open reads frames.
+    ///
+    /// The indexes of a large database, other than its vector indexes, are
+    /// built on other threads after this returns. A query that needs one
+    /// waits for that one; the first write waits for all of them. That is
+    /// also when the constraints are checked against the loaded data: if it
+    /// violates one, which takes a damaged or altered file, every write
+    /// fails and names the constraint. A small database is checked before
+    /// this returns, and fails to open.
     pub fn open_named(
         database_name: impl AsRef<str>,
         options: DatabaseOpenOptions,
     ) -> Result<Self, LoraError> {
         let name = DatabaseName::parse(database_name.as_ref())?;
-        let archive = Arc::new(WalArchive::open(
+        let (archive, loaded) = WalArchive::open(
             options.database_path_for(&name),
             name.relative_path().to_path_buf(),
             options.max_database_bytes,
-        )?);
-        let (mut graph, snapshot_lsn, legacy_snapshot) = match archive.snapshot_path() {
-            Some(path) => {
-                let (graph, info) = crate::snapshot::read_graph_snapshot_file(&path, None)?;
-                (
-                    graph,
-                    info.wal_lsn.map(Lsn::new).unwrap_or(Lsn::ZERO),
-                    info.format_version < LATEST_SNAPSHOT_FORMAT,
-                )
-            }
+            |snapshot| {
+                snapshot
+                    .map(|file| {
+                        lora_snapshot::read_graph_snapshot_deferring(BufReader::new(file), None)
+                    })
+                    .transpose()
+            },
+        )?;
+        let archive = Arc::new(archive);
+        let (mut graph, snapshot_lsn, legacy_snapshot) = match loaded? {
+            Some((graph, info)) => (
+                graph,
+                info.wal_lsn.map(Lsn::new).unwrap_or(Lsn::ZERO),
+                info.format_version < LATEST_SNAPSHOT_FORMAT,
+            ),
             None => (InMemoryGraph::new(), Lsn::ZERO, false),
         };
         let snapshot_bytes = archive.snapshot_bytes();
@@ -246,7 +260,8 @@ impl Database<InMemoryGraph> {
         let snapshot_path = snapshot_path.as_ref();
         let (mut graph, snapshot_lsn) = match File::open(snapshot_path) {
             Ok(f) => {
-                let (graph, info) = lora_snapshot::read_graph_snapshot(BufReader::new(f), None)?;
+                let (graph, info) =
+                    lora_snapshot::read_graph_snapshot_deferring(BufReader::new(f), None)?;
                 (graph, info.wal_lsn.map(Lsn::new).unwrap_or(Lsn::ZERO))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (InMemoryGraph::new(), Lsn::ZERO),
@@ -254,7 +269,11 @@ impl Database<InMemoryGraph> {
         };
 
         match wal_config {
-            WalConfig::Disabled => Ok(Self::from_graph(graph)),
+            WalConfig::Disabled => {
+                let mut db = Self::from_graph(graph);
+                db.index_build = IndexBuilder::start(&db.store);
+                Ok(db)
+            }
             WalConfig::Enabled {
                 dir,
                 sync_mode,
@@ -301,7 +320,8 @@ impl Database<InMemoryGraph> {
     /// `Database` envelope. Shared by every WAL-backed constructor.
     /// `checkpoint_wal_bytes` is the automatic checkpoint size for a
     /// database with a snapshot location (0 turns it off); one without
-    /// only warns when its WAL grows past the default size.
+    /// only warns when its WAL grows past the default size. Indexes
+    /// the restore left for later start building here, on another thread.
     fn from_graph_with_wal(
         mut graph: InMemoryGraph,
         recorder: Arc<WalRecorder>,
@@ -324,7 +344,9 @@ impl Database<InMemoryGraph> {
             writer.clone(),
             recorder.clone(),
         );
+        let index_build = IndexBuilder::start(&store);
         Self {
+            index_build,
             store,
             writer,
             wal: Some(recorder),
@@ -344,6 +366,7 @@ where
     /// Build a database from a pre-wrapped, shared store.
     pub(crate) fn new(store: Arc<LiveStore<S>>) -> Self {
         Self {
+            index_build: None,
             store,
             writer: Arc::new(Mutex::new(())),
             wal: None,

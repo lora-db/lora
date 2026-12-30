@@ -49,7 +49,8 @@ pub use codec::{
 pub use errors::{Result, SnapshotCodecError};
 pub use format::DATABASE_SNAPSHOT_MAGIC;
 pub use graph::{
-    encode_graph_snapshot, read_graph_snapshot, read_snapshot_info, write_graph_snapshot,
+    encode_graph_snapshot, read_graph_snapshot, read_graph_snapshot_deferring, read_snapshot_info,
+    write_graph_snapshot,
 };
 pub use options::{
     Compression, EncryptionKey, PasswordKdfParams, SnapshotCredentials, SnapshotEncryption,

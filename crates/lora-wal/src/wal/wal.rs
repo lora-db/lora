@@ -136,6 +136,10 @@ pub struct Wal {
     appended_bytes: AtomicU64,
     /// `appended_bytes` at the last [`Self::mark_checkpoint`].
     checkpoint_mark: AtomicU64,
+    /// See [`Self::uncovered_bytes`]: `appended_bytes` at the last
+    /// checkpoint that finished, and what an open replayed since it.
+    covered_mark: AtomicU64,
+    replayed_bytes: AtomicU64,
     /// See [`Self::set_growth_listener`]; 0 when no listener is set.
     growth_threshold: AtomicU64,
     growth_listener: Mutex<Option<GrowthListener>>,
@@ -271,6 +275,8 @@ impl Wal {
             durable_listener: Mutex::new(None),
             appended_bytes: AtomicU64::new(0),
             checkpoint_mark: AtomicU64::new(0),
+            covered_mark: AtomicU64::new(0),
+            replayed_bytes: AtomicU64::new(0),
             growth_threshold: AtomicU64::new(0),
             growth_listener: Mutex::new(None),
             fsync_held: AtomicBool::new(false),
@@ -732,6 +738,20 @@ impl Wal {
         );
     }
 
+    /// About how much log the next open replays: what this process appended
+    /// and what its own open replayed, since the last finished checkpoint.
+    pub fn uncovered_bytes(&self) -> u64 {
+        self.appended_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.covered_mark.load(Ordering::Relaxed))
+            + self.replayed_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count `bytes` an open replayed in [`Self::uncovered_bytes`].
+    pub fn add_uncovered_bytes(&self, bytes: u64) {
+        self.replayed_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// Install (or with `None` remove) the callback told after each commit
     /// that leaves [`Self::bytes_since_checkpoint`] at or above `threshold`
     /// bytes. A host uses it to checkpoint by WAL growth. It keeps firing
@@ -920,6 +940,11 @@ impl Wal {
     /// ends here.
     pub fn truncate_up_to(&self, fence_lsn: Lsn) -> Result<(), WalError> {
         self.mark_checkpoint();
+        self.covered_mark.store(
+            self.appended_bytes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.replayed_bytes.store(0, Ordering::Relaxed);
         let mut state = self.lock_state()?;
         let active_id = state.active_segment_id;
         let entries = self.segments.list()?;

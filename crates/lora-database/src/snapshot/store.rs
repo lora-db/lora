@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use anyhow::{anyhow, Context, Result};
-use lora_snapshot::{read_graph_snapshot, write_graph_snapshot, SnapshotOptions};
+use lora_snapshot::{
+    read_graph_snapshot, read_graph_snapshot_deferring, write_graph_snapshot, SnapshotOptions,
+};
 use lora_store::{InMemoryGraph, SnapshotMeta};
 use lora_wal::{Lsn, WalRecorder};
 
@@ -120,9 +122,11 @@ impl ManagedSnapshotStore {
         };
         let file =
             File::open(&path).with_context(|| format!("open snapshot {}", path.display()))?;
-        let (loaded, info) =
-            read_graph_snapshot(BufReader::new(file), self.config.codec.encryption.as_ref())
-                .with_context(|| format!("load snapshot {}", path.display()))?;
+        let (loaded, info) = read_graph_snapshot_deferring(
+            BufReader::new(file),
+            self.config.codec.encryption.as_ref(),
+        )
+        .with_context(|| format!("load snapshot {}", path.display()))?;
         replace_graph(graph, loaded);
         let lsn = info.wal_lsn.map(Lsn::new).unwrap_or(Lsn::ZERO);
         *self.lock_newest() = lsn;

@@ -57,7 +57,6 @@ next, **P2** planned, **P3** when convenient.
 - [ ] P2 Managed checkpoints run inline on commit, under the writer mutex (`write_guard.rs:173-186`, `snapshot/store.rs:135-151`); move to a worker.
 - [ ] P3 Time-based checkpoint scheduler (only `checkpoint_every_commits` and `checkpoint_wal_bytes`).
 - [ ] P3 Consolidate torn-tail detection (`lora-wal/src/segment.rs:335-343`, ADR 0004).
-- [ ] P3 Binary vector-index trailer in snapshot v5 (JSON today, `lora-snapshot/src/format.rs:14-18`).
 - [ ] P3 Remove the unused `LockTable` / `WriteSetLocks` and the dead `lock_table` field (`lora-store/src/lock_table.rs`, `database/mod.rs:114-118`, `builder.rs:239,258`): the single writer is the design.
 
 ## lora-graphql

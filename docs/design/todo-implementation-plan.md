@@ -292,7 +292,7 @@ Grouped so that items sharing machinery are built once.
 
 | Item | TODO | Size | Note |
 | --- | --- | --- | --- |
-| Snapshot save and load benchmark | 41 | S | First: the baseline for the binary vector trailer |
+| Snapshot save and load benchmark | 41 | S | A baseline for later format changes |
 | Order-only index scan; count a range from the index | 37 | M + M | Nodes missing the property must still be returned. Feeds `totalCount` in lora-graphql |
 | Paged relationship scans | 39 | M | Node scans are done; scans feeding a write keep copying ids |
 | Multi-argument calls stop copying a carried list | 20 | M | `Cow` arguments across `eval/builtins/*` |
@@ -313,8 +313,6 @@ What stays is independent and small:
 - Managed checkpoints on a worker instead of inline under the writer
   mutex (M), then the time-based scheduler (line 54, S).
 - Consolidate torn-tail detection (line 55, S to M) and update ADR 0004.
-- Binary vector-index trailer (line 56, M). Old readers fail on a binary
-  payload, so this is a format version or a tag byte.
 - Remove the unused `LockTable` and the dead `lock_table` field (S).
 - `anyhow::Result` out of the public stream API (line 108), with the
   bindings.

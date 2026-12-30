@@ -568,18 +568,15 @@ fn fulltext_one(registry: &FulltextRegistry) -> usize {
         for property in &index.properties {
             total += property.capacity();
         }
-        // Term strings are shared `Arc<str>`s: charged once, on the
-        // postings key; the per-entity lists hold pointers.
+        // The postings' keys hold each term once; the per-entity lists
+        // hold an entity's terms packed into one string.
         total += index.postings.structure_bytes() + index.entity_terms.structure_bytes();
         for (term, postings) in index.postings.iter() {
             total += BTREE_PER_ENTRY + size_of::<std::sync::Arc<str>>() + ARC_HEADER + term.len();
             total += postings.heap_bytes();
         }
         for terms in index.entity_terms.values() {
-            total += BTREE_PER_ENTRY
-                + size_of::<u64>()
-                + ARC_HEADER
-                + terms.len() * size_of::<std::sync::Arc<str>>();
+            total += BTREE_PER_ENTRY + size_of::<u64>() + ARC_HEADER + terms.packed_len();
         }
     }
     total

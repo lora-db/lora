@@ -15,7 +15,8 @@
 //! - `chunked_vec` — the copy-on-write radix tree behind adjacency and the
 //!   other per-id tables; `record_slab` has the same shape.
 //! - `property_index` — hash-bucket property indexes used by the
-//!   `find_*_by_property` lookups.
+//!   `find_*_by_property` lookups; `property_index_build` fills one from
+//!   existing records on every core.
 //! - `snapshot` — bridge between [`InMemoryGraph`] and the portable
 //!   [`crate::SnapshotPayload`] vocabulary.
 //! - `tests` — unit tests covering the in-memory backend.
@@ -35,10 +36,13 @@ mod id_bitmap;
 mod id_map;
 mod id_set;
 mod impls;
+mod index_build;
 mod index_catalog;
 mod mem_report;
 mod point_index;
 mod property_index;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+mod property_index_build;
 mod record_slab;
 mod secondary_index_maintenance;
 mod snapshot;
@@ -57,6 +61,8 @@ mod model_tests;
 #[cfg(test)]
 mod parallel_build_tests;
 #[cfg(test)]
+mod restore_tests;
+#[cfg(test)]
 mod test_util;
 #[cfg(test)]
 mod tests;
@@ -69,6 +75,8 @@ pub use constraint_catalog::{
 };
 pub use constraint_enforce::ConstraintViolation;
 pub use graph::InMemoryGraph;
+pub use hnsw::HnswNodeSnapshot;
+pub use index_build::{set_background_index_min_records, IndexBuild};
 pub use index_catalog::{
     CreateIndexError, CreateIndexOutcome, DropIndexError, DropIndexOutcome, IndexCatalog,
     IndexConfigValue, IndexDefinition, IndexRequest, StoredIndexEntity, StoredIndexKind,

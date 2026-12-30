@@ -30,6 +30,7 @@ impl GraphStorage for InMemoryGraph {
     }
 
     fn fulltext_search(&self, name: &str, query: &str, limit: Option<usize>) -> Vec<(u64, f64)> {
+        self.await_index(|work| work.is_named(name));
         // The index lives on exactly one entity scope; check both.
         let node_hits = self
             .fulltext_indexes_read(StoredIndexEntity::Node)
@@ -336,6 +337,14 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         query: &str,
     ) -> Option<Vec<NodeId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Text,
+                crate::StoredIndexEntity::Node,
+                label,
+                property,
+            )
+        });
         let registry = self.text_indexes_read(crate::StoredIndexEntity::Node);
         let candidates = registry.candidates(label, property, query)?;
         Some(candidates.into_iter().collect())
@@ -348,6 +357,7 @@ impl GraphStorage for InMemoryGraph {
         lo: Option<&PropertyValue>,
         hi: Option<&PropertyValue>,
     ) -> Option<Vec<NodeId>> {
+        self.await_sorted(crate::StoredIndexEntity::Node, label, property);
         let registry = self.sorted_indexes_read(crate::StoredIndexEntity::Node);
         let members = self.nodes_by_label.get(label).map_or(0, |ids| ids.len());
         if lo.is_none() && hi.is_none() && registry.holds_at_least(label, property, members / 2) {
@@ -366,6 +376,7 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         like: &PropertyValue,
     ) -> Option<Vec<NodeId>> {
+        self.await_sorted(crate::StoredIndexEntity::Node, label, property);
         self.sorted_indexes_read(crate::StoredIndexEntity::Node)
             .other_temporal_kind_ids(label, property, like)
     }
@@ -380,6 +391,7 @@ impl GraphStorage for InMemoryGraph {
         after: Option<(&PropertyValue, NodeId)>,
         max: usize,
     ) -> Option<Vec<NodeId>> {
+        self.await_sorted(crate::StoredIndexEntity::Node, label, property);
         self.sorted_indexes_read(crate::StoredIndexEntity::Node)
             .ordered_chunk(label, property, lo, hi, descending, after, max)
     }
@@ -395,6 +407,9 @@ impl GraphStorage for InMemoryGraph {
         after: Option<(&PropertyValue, NodeId)>,
         max: usize,
     ) -> Option<Vec<NodeId>> {
+        self.await_index(|work| {
+            work.is_composite(crate::StoredIndexEntity::Node, label, components)
+        });
         self.sorted_indexes_read(crate::StoredIndexEntity::Node)
             .composite_chunk(label, components, prefix, lo, hi, descending, after, max)
     }
@@ -405,6 +420,7 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         element: &PropertyValue,
     ) -> Option<Vec<NodeId>> {
+        self.await_sorted(crate::StoredIndexEntity::Node, label, property);
         self.sorted_indexes_read(crate::StoredIndexEntity::Node)
             .element_candidates(label, property, element)
     }
@@ -415,6 +431,7 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         element: &PropertyValue,
     ) -> Option<Vec<RelationshipId>> {
+        self.await_sorted(crate::StoredIndexEntity::Relationship, rel_type, property);
         self.sorted_indexes_read(crate::StoredIndexEntity::Relationship)
             .element_candidates(rel_type, property, element)
     }
@@ -426,6 +443,14 @@ impl GraphStorage for InMemoryGraph {
         ll: (f64, f64),
         ur: (f64, f64),
     ) -> Option<Vec<NodeId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Point,
+                crate::StoredIndexEntity::Node,
+                label,
+                property,
+            )
+        });
         let registry = self.point_indexes_read(crate::StoredIndexEntity::Node);
         let candidates = registry.within_bbox(label, property, ll, ur)?;
         Some(candidates.into_iter().collect())
@@ -438,6 +463,14 @@ impl GraphStorage for InMemoryGraph {
         center: (f64, f64),
         max_distance: f64,
     ) -> Option<Vec<NodeId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Point,
+                crate::StoredIndexEntity::Node,
+                label,
+                property,
+            )
+        });
         let registry = self.point_indexes_read(crate::StoredIndexEntity::Node);
         let candidates = registry.within_distance(label, property, center, max_distance)?;
         Some(candidates.into_iter().collect())
@@ -449,6 +482,14 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         query: &str,
     ) -> Option<Vec<RelationshipId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Text,
+                crate::StoredIndexEntity::Relationship,
+                rel_type,
+                property,
+            )
+        });
         let registry = self.text_indexes_read(crate::StoredIndexEntity::Relationship);
         let candidates = registry.candidates(rel_type, property, query)?;
         Some(candidates.into_iter().collect())
@@ -461,6 +502,7 @@ impl GraphStorage for InMemoryGraph {
         lo: Option<&PropertyValue>,
         hi: Option<&PropertyValue>,
     ) -> Option<Vec<RelationshipId>> {
+        self.await_sorted(crate::StoredIndexEntity::Relationship, rel_type, property);
         let registry = self.sorted_indexes_read(crate::StoredIndexEntity::Relationship);
         let members = self
             .relationships_by_type
@@ -480,6 +522,7 @@ impl GraphStorage for InMemoryGraph {
         property: &str,
         like: &PropertyValue,
     ) -> Option<Vec<RelationshipId>> {
+        self.await_sorted(crate::StoredIndexEntity::Relationship, rel_type, property);
         self.sorted_indexes_read(crate::StoredIndexEntity::Relationship)
             .other_temporal_kind_ids(rel_type, property, like)
     }
@@ -491,6 +534,14 @@ impl GraphStorage for InMemoryGraph {
         ll: (f64, f64),
         ur: (f64, f64),
     ) -> Option<Vec<RelationshipId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Point,
+                crate::StoredIndexEntity::Relationship,
+                rel_type,
+                property,
+            )
+        });
         let registry = self.point_indexes_read(crate::StoredIndexEntity::Relationship);
         let candidates = registry.within_bbox(rel_type, property, ll, ur)?;
         Some(candidates.into_iter().collect())
@@ -503,6 +554,14 @@ impl GraphStorage for InMemoryGraph {
         center: (f64, f64),
         max_distance: f64,
     ) -> Option<Vec<RelationshipId>> {
+        self.await_index(|work| {
+            work.covers(
+                crate::StoredIndexKind::Point,
+                crate::StoredIndexEntity::Relationship,
+                rel_type,
+                property,
+            )
+        });
         let registry = self.point_indexes_read(crate::StoredIndexEntity::Relationship);
         let candidates = registry.within_distance(rel_type, property, center, max_distance)?;
         Some(candidates.into_iter().collect())

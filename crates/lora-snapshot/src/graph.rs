@@ -267,9 +267,31 @@ pub fn read_snapshot_info<R: Read>(mut reader: R) -> Result<SnapshotInfo> {
 /// the columns described in the module docs instead of the whole file
 /// and a decoded copy of every record.
 pub fn read_graph_snapshot<R: Read>(
-    mut reader: R,
+    reader: R,
     credentials: Option<&SnapshotCredentials>,
 ) -> Result<(InMemoryGraph, SnapshotInfo)> {
+    let (loaded, info) = read_loaded(reader, credentials)?;
+    Ok((loaded.finish()?, info))
+}
+
+/// [`read_graph_snapshot`], which may leave a large graph's indexes to
+/// [`InMemoryGraph::index_build`].
+pub fn read_graph_snapshot_deferring<R: Read>(
+    reader: R,
+    credentials: Option<&SnapshotCredentials>,
+) -> Result<(InMemoryGraph, SnapshotInfo)> {
+    let (loaded, info) = read_loaded(reader, credentials)?;
+    let graph = loaded
+        .builder
+        .finish_deferring(loaded.indexes, loaded.constraints, loaded.vector_indexes)
+        .map_err(store_error)?;
+    Ok((graph, info))
+}
+
+fn read_loaded<R: Read>(
+    mut reader: R,
+    credentials: Option<&SnapshotCredentials>,
+) -> Result<(LoadedBody, SnapshotInfo)> {
     let (manifest, manifest_bytes, checksum) = read_envelope_head(&mut reader)?;
     if !is_supported_format(manifest.format_version) {
         return Err(SnapshotCodecError::UnsupportedVersion(
@@ -354,14 +376,13 @@ pub fn read_graph_snapshot<R: Read>(
                 ));
             }
         };
-        let graph = loaded.finish()?;
-        return Ok((graph, info));
+        return Ok((loaded, info));
     };
 
     if hasher.finalize().as_bytes() != &checksum {
         return Err(SnapshotCodecError::ChecksumMismatch);
     }
-    Ok((loaded.finish()?, info))
+    Ok((loaded, info))
 }
 
 fn read_envelope_head<R: Read>(reader: &mut R) -> Result<(Manifest, Vec<u8>, [u8; 32])> {
@@ -581,7 +602,7 @@ pub(crate) struct LoadedBody {
 }
 
 impl LoadedBody {
-    fn finish(self) -> Result<InMemoryGraph> {
+    pub(crate) fn finish(self) -> Result<InMemoryGraph> {
         self.builder
             .finish(self.indexes, self.constraints, self.vector_indexes)
             .map_err(store_error)

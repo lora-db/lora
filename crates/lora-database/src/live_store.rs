@@ -71,6 +71,11 @@ impl<S> LiveStore<S> {
         *guard = value;
         self.epoch.fetch_add(1, Ordering::Release);
     }
+
+    /// Have the plan cache look at the graph's statistics again.
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl<S: Clone> LiveStore<S> {

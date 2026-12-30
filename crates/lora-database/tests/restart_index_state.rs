@@ -17,6 +17,10 @@ use lora_database::{Database, ExecuteOptions, InMemoryGraph, ResultFormat};
 use lora_store::{GraphStorage, MemoryReport, StoredIndexEntity};
 use lora_wal::{SyncMode, WalConfig};
 
+#[path = "support/every_index.rs"]
+mod every_index;
+use every_index::{change_docs, seed_docs, EVERY_KIND, EVERY_KIND_QUERIES};
+
 struct TmpDir {
     path: PathBuf,
 }
@@ -409,4 +413,54 @@ fn snapshot_restart_drops_implicit_indexes() {
         active_keys(&restarted),
         vec![(StoredIndexEntity::Node, "city".to_string(), false)]
     );
+}
+
+/// A database holding every kind of index answers after a restart as it
+/// did before, takes the same writes, and still does after replaying them
+/// over its checkpoint. Large enough that the indexes are built on every
+/// core.
+#[test]
+fn a_restart_restores_every_kind_of_index() {
+    let dir = TmpDir::new("every-kind");
+    let open = || {
+        Database::open_named(
+            "every",
+            lora_database::DatabaseOpenOptions::default().with_database_dir(dir.path()),
+        )
+        .unwrap()
+    };
+    let answers = |db: &Database<InMemoryGraph>| -> Vec<String> {
+        EVERY_KIND_QUERIES.iter().map(|q| rows(db, q)).collect()
+    };
+
+    let writer = open();
+    seed_docs(&writer, 0, 6_000);
+    for statement in EVERY_KIND {
+        run(&writer, statement);
+    }
+    let mut last = writer;
+    for round in 1..=3 {
+        change_docs(&last, round);
+        let expected = answers(&last);
+        for (query, rows) in EVERY_KIND_QUERIES.iter().zip(&expected) {
+            assert!(rows.contains("\"v\""), "no rows for {query}: {rows}");
+        }
+        let indexes = last.with_store(|g| g.list_indexes());
+        let keys = active_keys(&last);
+        // The first two rounds restart from a checkpoint, the last one
+        // from a checkpoint and the writes after it.
+        if round < 3 {
+            last.sync().unwrap();
+        }
+        drop(last);
+        last = open();
+        assert_eq!(last.with_store(|g| g.list_indexes()), indexes, "{round}");
+        assert_eq!(active_keys(&last), keys, "{round}");
+        for ((query, before), after) in EVERY_KIND_QUERIES.iter().zip(&expected).zip(answers(&last))
+        {
+            assert_eq!(before, &after, "round {round}: {query}");
+        }
+        expect_violation(&last, "CREATE (:Doc {key: 'doc:77', rank: 1})");
+        expect_violation(&last, "CREATE (:Doc {key: 'new'})");
+    }
 }
