@@ -18,7 +18,9 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 """
-# The body is a Tera template rendered once per version section. The commit
+# The body is a Tera template rendered once per version section. Breaking
+# changes come first, from the `BREAKING CHANGE:` footers (or the subject of a
+# `!` commit without one); such a commit is also listed under its type. The commit
 # hashes are linked back to GitHub via `get_env(name="GITHUB_REPO_URL")`; the
 # release workflow exports that variable (see .github/workflows/release.yml)
 # and the default keeps local `git cliff` runs working too.
@@ -28,6 +30,21 @@ body = """
 ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
 {% else -%}
 ## [unreleased]
+{% endif %}
+{% set breaking = commits | filter(attribute="breaking", value=true) -%}
+{% if breaking | length > 0 %}
+### Breaking changes
+{% for commit in breaking %}
+{%- set notes = commit.footers | filter(attribute="breaking", value=true) -%}
+{%- for note in notes %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ note.value | split(pat="\n") | join(sep=" ") | upper_first }} \
+  ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repo_url }}/commit/{{ commit.id }}))\
+{% endfor -%}
+{%- if notes | length == 0 %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }} \
+  ([`{{ commit.id | truncate(length=7, end="") }}`]({{ repo_url }}/commit/{{ commit.id }}))\
+{% endif -%}
+{% endfor %}
 {% endif %}
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | upper_first }}
@@ -61,8 +78,6 @@ commit_parsers = [
   { message = "^chore\\(release\\):", skip = true },
   { message = "^chore",    group = "Maintenance" },
   { message = "^revert",   group = "Reverts" },
-  # Breaking changes surface via the footer regardless of type.
-  { body = ".*BREAKING CHANGE.*", group = "Breaking changes" },
 ]
 
 protect_breaking_commits = true
